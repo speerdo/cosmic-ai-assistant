@@ -14,31 +14,34 @@ scripts/fetch-native
 scripts/fetch-models --asr --vad
 scripts/fetch-models
 # Start this in a separate terminal if you don't have a local Ollama server.
-CUDA_VISIBLE_DEVICES=-1 OLLAMA_NO_CLOUD=1 ollama serve
+CUDA_VISIBLE_DEVICES=-1 OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11439 ollama serve
 ```
 
 ```sh
-ollama pull granite4.1:8b
-curl -fsS http://127.0.0.1:11434/api/generate \
+OLLAMA_HOST=127.0.0.1:11439 ollama pull granite4.1:8b
+curl -fsS http://127.0.0.1:11439/api/generate \
     -H 'Content-Type: application/json' \
     -d '{"model":"granite4.1:8b","keep_alive":"60m"}'
-scripts/bench-replay 1 granite4.1:8b 11434  # prime the model and phrase caches
-scripts/bench-replay 5 granite4.1:8b 11434
-scripts/bench-replay 5 granite4.1:8b 11434
+scripts/bench-replay 1 granite4.1:8b 11439  # prime the model and phrase caches
+scripts/bench-replay 5 granite4.1:8b 11439
+scripts/bench-replay 5 granite4.1:8b 11439
 ```
 
 Arguments are groups per task, local Ollama model, and Ollama port. Each
 group runs one cold turn and two warm turns. The script generates PCM16,
-mono, 16 kHz WAVs with eSpeak NG on each invocation. It isolates the profile and state directories and runs without desktop
-D-Bus. The lock probe therefore reports unknown and the standard gate
-still applies. The harness uses the normal model and phrase cache.
+mono, 16 kHz WAVs with eSpeak NG on each invocation. It isolates the profile
+and state directories and runs without desktop D-Bus. The lock probe reports
+unknown and the standard gate still applies. The harness uses the normal model
+and phrase cache. It inherits `XDG_DATA_HOME`, so ASR hotwords can still come
+from installed desktop entries in `~/.local/share/applications` by default.
 
 **Cold** is the first turn after constructing a fresh daemon engine,
 loading ASR, and waiting for Kokoro's boot-time phrase cache to be ready.
 Both cold and warm measurements start at release, after startup. Ollama
 is resident for both. **Warm** turns share the group's engine, ASR, TTS,
-and HTTP client. They also inherit that group's conversation history,
-which can change the prompt and token count.
+and HTTP client. Warm turn 1 carries one prior turn of conversation history,
+and warm turn 2 carries two. Keep the same group shape for later comparisons,
+with one cold turn followed by two warm turns.
 
 ## Tasks and boundaries
 
@@ -51,7 +54,9 @@ which can change the prompt and token count.
   Success requires a gate-approved tool call and a final reply containing
   the fixture answer, Calculator, plus audible output. The desktop tool
   supplies synthetic data. The actual Ollama model chooses when to call
-  the tool and writes the reply.
+  the tool and writes the reply. The stub registers one tool schema
+  (`list_windows`). A live daemon registers around 25 or more, so the
+  841-token cold prompt and its prefill timing describe the single-tool setup.
 
 The harness replays the WAVs at capture rate into the same ring and ears
 controller the daemon uses. It records committed transcript time, real
@@ -151,6 +156,12 @@ Run A succeeded on 5/5 turns with 0 timeouts. Run B succeeded on 5/5 with 0 time
 | provider cost (USD) | 5 / 0 / 0 | 5 / 0 / 0 | 0.0% |
 
 ### Windows · warm
+
+The first warm turn adds 126 prompt tokens (967 total) and the second adds
+252 (1,093 total) relative to the cold turn. This makes the prompt-token
+bucket bimodal. Nearest-rank p50 falls on the first warm turn and p95 on the
+second. On CPU, the median transcript-to-audible latency was about 0.5–0.6 s
+slower in the warm bucket than in the cold bucket across the two runs.
 
 Run A succeeded on 10/10 turns with 0 timeouts. Run B succeeded on 10/10 with 0 timeouts.
 
