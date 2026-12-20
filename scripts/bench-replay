@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Generate repeatable, non-personal fixtures and run the local replay suite.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+runs="${1:-5}"
+model="${2:-granite4.1:8b}"
+port="${3:-11434}"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+fixture() {
+    espeak-ng -v en-us -s 150 --stdout "$2" |
+        ffmpeg -hide_banner -loglevel error -i pipe:0 -ar 16000 -ac 1 \
+            -af 'adelay=750,apad=pad_dur=0.12' -c:a pcm_s16le "$scratch/$1.wav"
+}
+fixture maximize 'Maximize this window.'
+fixture windows 'Use the list windows tool. What application is open?'
+
+# Use a keyless loopback backend. The placeholder prevents Secret Service
+# lookup. Keep the daemon's prompt free of any existing user profile or notes.
+env -u COSMO_API_BASE -u DBUS_SESSION_BUS_ADDRESS \
+    DBUS_SYSTEM_BUS_ADDRESS="unix:path=$scratch/no-system-bus" \
+    COSMO_API_KEY=bench-placeholder XDG_CONFIG_HOME="$scratch" XDG_STATE_HOME="$scratch" \
+    cargo run --locked --release -p cosmo-daemon --features ears --example bench_replay -- \
+        "$scratch" "$runs" "$model" "$port"

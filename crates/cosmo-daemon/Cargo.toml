@@ -75,3 +75,7 @@ required-features = ["speech", "ears"]
 [[bin]]
 name = "cosmod"
 path = "src/main.rs"
+
+[[example]]
+name = "bench_replay"
+required-features = ["ears"]
