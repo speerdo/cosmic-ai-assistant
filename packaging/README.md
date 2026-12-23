@@ -10,7 +10,7 @@ downloads, so the packages stay small and nobody redistributes a model.
 | `desktop/…CosmoOverlay.desktop` | The overlay, started at login (`/etc/xdg/autostart`). |
 | `desktop/…CosmoApplet.desktop` | The panel applet's entry (`X-CosmicApplet`). The user adds it in the panel settings. |
 | `udev/70-cosmo-trigger.rules` | Tags keyboards `uaccess` so the active seat's user can read the trigger key (Fedora doesn't by default). Trade-off in `SECURITY.md`. |
-| `build-deb` | Builds `cosmo` and `cosmo-applet` `.deb`s for Pop!_OS / Ubuntu into `out/`. |
+| `build-deb` | Builds `cosmo` and `cosmo-applet` `.deb`s for Pop!_OS / Ubuntu into `out/`. The version rises with each commit and names it (`0.1.0+git<count>.<sha>-1`); `out/cosmo.deb` and `out/cosmo-applet.deb` link to the newest build. |
 | `rpm/cosmo.spec` | The Fedora spec, for COPR (networking enabled for builds). |
 | `check-deps` | Fails if a binary gains a shared-library dependency beyond the audited set. |
 | `gen-licenses`, `about.toml` | Licence notices from the dependency graph (`cargo about`). GPL is refused for everything except `cosmo-applet`. |

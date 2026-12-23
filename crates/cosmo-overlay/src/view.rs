@@ -445,6 +445,7 @@ mod tests {
             state,
             paused: false,
             version: "0".into(),
+            commit: None,
             pending_holds: holds
                 .iter()
                 .map(|t| cosmo_ipc::PendingHold {

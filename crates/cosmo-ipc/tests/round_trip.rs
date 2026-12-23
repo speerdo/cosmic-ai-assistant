@@ -39,7 +39,16 @@ fn every_response_variant_round_trips() {
             state: State::Waiting,
             paused: false,
             version: "0.1.0".into(),
+            commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
             pending_holds: vec![hold()],
+        }),
+        // A build without git reports no commit.
+        Response::Status(StatusInfo {
+            state: State::Idle,
+            paused: false,
+            version: "0.1.0".into(),
+            commit: None,
+            pending_holds: vec![],
         }),
         Response::Doctor(DoctorReport {
             checks: vec![DoctorCheck {
@@ -291,4 +300,44 @@ fn doctor_check_without_warn_reads_as_no_warning() {
     let check: DoctorCheck =
         serde_json::from_str(r#"{"name":"ears","ok":true,"detail":"fine"}"#).unwrap();
     assert!(check.ok && !check.warn);
+}
+
+/// `commit` was added after the first installs. An update replaces the CLI
+/// on disk while the old daemon keeps running, so a new CLI has to read an
+/// old daemon's status.
+#[test]
+fn status_without_a_commit_still_reads() {
+    let old =
+        r#"{"type":"status","state":"idle","paused":false,"version":"0.1.0","pending_holds":[]}"#;
+    let Response::Status(status) = serde_json::from_str(old).unwrap() else {
+        panic!("not a status");
+    };
+    assert_eq!(status.commit, None);
+}
+
+/// The other direction: an old client reads a new daemon's status. `Old` is
+/// `StatusInfo` as it was before `commit`, inside the same tagged enum.
+#[test]
+fn a_client_from_before_commit_reads_a_new_status() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldResponse {
+        Status(Old),
+    }
+    #[derive(serde::Deserialize)]
+    struct Old {
+        version: String,
+        pending_holds: Vec<PendingHold>,
+    }
+    let new = serde_json::to_string(&Response::Status(StatusInfo {
+        state: State::Idle,
+        paused: false,
+        version: "0.1.0".into(),
+        commit: Some("0123456789abcdef0123456789abcdef01234567-dirty".into()),
+        pending_holds: vec![hold()],
+    }))
+    .unwrap();
+    let OldResponse::Status(old) = serde_json::from_str(&new).unwrap();
+    assert_eq!(old.version, "0.1.0");
+    assert_eq!(old.pending_holds.len(), 1);
 }

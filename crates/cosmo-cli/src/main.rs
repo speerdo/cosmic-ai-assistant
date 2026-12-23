@@ -30,7 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Daemon status: state, pending holds, version.
+    /// Daemon status: state, pending holds, version, the commit it was built
+    /// from.
     Status,
     /// First-run setup: about you (name, home town for the weather,
     /// units), the local models, and a reasoning provider. Safe to re-run.
@@ -462,6 +463,12 @@ fn render(response: Response) -> i32 {
         Response::Status(status) => {
             println!("state:     {:?}", status.state);
             println!("version:   {}", status.version);
+            // The running daemon's, never this CLI's: after an update they
+            // differ until the daemon is restarted.
+            println!(
+                "commit:    {}",
+                status.commit.as_deref().unwrap_or("unknown")
+            );
             println!("paused:    {}", status.paused);
             if status.pending_holds.is_empty() {
                 println!("pending:   none");
