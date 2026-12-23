@@ -142,6 +142,13 @@ impl Intent {
     pub const READ_ONLY: bool = false;
     pub const DESTRUCTIVE: bool = false;
 
+    /// Whether it can't change what a task in hand is working on: player
+    /// controls, the volume, and asking the time or date. Such a command
+    /// leaves a running task and a held action alone.
+    pub fn is_harmless(&self) -> bool {
+        matches!(self, Self::Media(_) | Self::Volume(_) | Self::Ask(_))
+    }
+
     /// Whether what the actuator returns is the answer, to be spoken.
     pub fn speaks(&self) -> bool {
         matches!(self, Self::Ask(_))

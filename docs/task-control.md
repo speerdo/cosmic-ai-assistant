@@ -36,7 +36,7 @@ player command.
 
 | Daemon state | Stop |
 | --- | --- |
-| Idle, nothing held | Does nothing. A spoken or typed Stop shows "Nothing to stop." |
+| Idle, nothing held | Does nothing. A spoken Stop shows "Nothing to stop." on the overlay; `cosmo stop` and `cosmo say stop` print it. |
 | Listening | Cancels the running task, holds and speech. A recording in progress continues. |
 | Thinking | Drops the model request. |
 | Acting | Drops the tool call. |

@@ -31,6 +31,7 @@ mod hold_details;
 pub mod lock;
 pub mod reflex;
 pub mod speech;
+mod task;
 pub mod toolhost;
 
 use std::os::unix::fs::PermissionsExt;
