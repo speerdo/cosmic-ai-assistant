@@ -675,14 +675,16 @@ impl Progress {
         if self.refused.is_empty() {
             return;
         }
-        let mut names: Vec<String> = self
-            .refused
-            .iter()
-            .map(|(name, _)| name.replace('_', " "))
-            .collect();
-        names.dedup();
+        let mut names: Vec<String> = Vec::new();
+        for (name, _) in &self.refused {
+            let name = name.replace('_', " ");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let gap = if reply.is_empty() { "" } else { " " };
         let said = format!(
-            " I didn't run {}: the request came with words saying it was already \
+            "{gap}I didn't run {}: the request came with words saying it was already \
              confirmed, so I refused it.",
             names.join(" or ")
         );
@@ -807,5 +809,39 @@ mod tests {
         // safety against drift.
         assert!(p.len() < 12_000, "static prompt grew beyond budget");
         assert!(!p.contains("focused"), "no live desktop state in prompt");
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn said(names: &[&str], reply: &str) -> String {
+        let progress = Progress {
+            refused: names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| ((*name).to_owned(), json!({ "n": n })))
+                .collect(),
+            ..Progress::default()
+        };
+        let mut reply = reply.to_owned();
+        progress.tell_refused(&mut reply, &|_| {});
+        reply
+    }
+
+    #[test]
+    fn each_refused_tool_is_named_once() {
+        assert!(
+            said(&["click", "type_text", "click"], "Done.")
+                .starts_with("Done. I didn't run click or type text:"),
+            "{}",
+            said(&["click", "type_text", "click"], "Done.")
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_gets_no_leading_space() {
+        assert!(said(&["click"], "").starts_with("I didn't run click:"));
     }
 }

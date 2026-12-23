@@ -11,6 +11,7 @@ use cosmo_focus::control::Window;
 use cosmo_gate::{LockSource, LockState};
 use cosmo_tools::terminal::Pane;
 use futures::future::BoxFuture;
+use tokio::sync::Notify;
 
 pub struct Screen {
     pub focused: Mutex<Option<Window>>,
@@ -19,6 +20,10 @@ pub struct Screen {
     pub lock: Mutex<LockState>,
     /// Set when the terminal pane can't be read.
     pub pane_unreadable: Mutex<bool>,
+    /// While set, reading the pane waits for it to be notified.
+    pub pane_pause: Mutex<Option<Arc<Notify>>>,
+    /// Notified when a read starts waiting.
+    pub pane_waiting: Notify,
 }
 
 impl Default for Screen {
@@ -34,6 +39,8 @@ impl Default for Screen {
             clipboard: Mutex::new("hello".into()),
             lock: Mutex::new(LockState::Unlocked),
             pane_unreadable: Mutex::new(false),
+            pane_pause: Mutex::new(None),
+            pane_waiting: Notify::new(),
         }
     }
 }
@@ -54,6 +61,11 @@ impl Surroundings for Screen {
 
     fn pane(&self) -> BoxFuture<'_, Result<Option<Pane>, String>> {
         Box::pin(async {
+            let pause = self.pane_pause.lock().unwrap().clone();
+            if let Some(resume) = pause {
+                self.pane_waiting.notify_one();
+                resume.notified().await;
+            }
             if *self.pane_unreadable.lock().unwrap() {
                 return Err("tmux didn't answer".into());
             }

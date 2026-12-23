@@ -18,10 +18,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tracing::Instrument;
 
 use cosmo_config::Config;
@@ -151,7 +151,7 @@ struct Finished<'a> {
     provider: &'static str,
     usage: Option<cosmo_reason::TurnUsage>,
     /// Dropped before anything is published, so it no longer shows.
-    working: Working<'a>,
+    working: Working,
     outcome: Result<Result<cosmo_reason::ToolOutcome, cosmo_reason::ReasonError>, Interruption>,
     history: Vec<serde_json::Value>,
     /// The history's length before the turn.
@@ -174,7 +174,22 @@ enum Ask<'a> {
     /// The user said something.
     Say(&'a str),
     /// A held call has run: carry its task on. `ran` is the tool.
-    CarryOn { task: Box<Unfinished>, ran: String },
+    CarryOn {
+        task: Box<Unfinished>,
+        ran: String,
+        /// How often the history had grown when the call's result went in.
+        history_writes: u64,
+    },
+}
+
+/// An approved call that hasn't run yet.
+struct Approved {
+    parked: ParkedCall,
+    held: HeldCall,
+    /// Has it in hand from the moment it is approved.
+    working: Working,
+    /// Says why, if it is called off before it runs.
+    called_off: oneshot::Receiver<&'static str>,
 }
 
 /// What the daemon keeps about a held call, next to the gate's own record of
@@ -194,6 +209,15 @@ struct Unfinished {
     progress: Progress,
     /// The provider's name and address: only these may be sent the result.
     provider: (&'static str, String),
+}
+
+/// What an utterance came to for the oldest hold.
+enum Heard {
+    /// It approved the call of this token.
+    Confirmed(String, Box<Option<Approved>>),
+    /// Said where a confirmation needs the key.
+    NeedsKey,
+    Other,
 }
 
 /// What became of an approved call.
@@ -219,8 +243,8 @@ fn endpoint_url(reasoner: &cosmo_reason::Reasoner) -> String {
 /// Why an approval's wait or checks ended early.
 fn cut_short(why: Interruption) -> String {
     match why {
-        Interruption::Stopped => "you stopped it",
-        Interruption::Replaced => "you gave a new instruction",
+        Interruption::Stopped => STOPPED_IT,
+        Interruption::Replaced => NEW_INSTRUCTION,
         Interruption::TooLong => "it ran out of time",
     }
     .into()
@@ -234,6 +258,11 @@ fn unchecked((sentence, reason): (String, String), ran: bool) -> (String, String
     const NOTE: &str = " The action had already run; I couldn't check it.";
     (sentence + NOTE, reason + NOTE)
 }
+
+/// What calls off an approved call that hasn't run yet.
+const STOPPED_IT: &str = "you stopped it";
+const NEW_INSTRUCTION: &str = "you gave a new instruction";
+const CANCELLED_IT: &str = "you cancelled it";
 
 const PROVIDER_CHANGED: &str =
     "I ran it. The AI provider changed meanwhile, so I haven't sent it the result or checked it.";
@@ -282,6 +311,14 @@ fn tool_names(names: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The holds a client may be told of: those with what they act on noted.
+fn listed(gate: &Gate, held: &Mutex<HashMap<String, HeldCall>>) -> Vec<ParkedCall> {
+    let held = held.lock().unwrap();
+    let mut pending = gate.pending();
+    pending.retain(|p| held.contains_key(&p.token));
+    pending
 }
 
 /// logind `LockedHint` probe over the system bus.
@@ -405,6 +442,9 @@ pub struct Engine {
     /// Conversation history for the reasoning loop (compacted per turn by
     /// keeping only the tail; phase 5 replaces with the Realtime session).
     history: Mutex<Vec<serde_json::Value>>,
+    /// Counts the times `history` has grown or been cleared; changed only
+    /// with its lock held.
+    history_writes: AtomicU64,
     /// Spoken replies; `None` when there is no audio sink (built without
     /// the `speech` feature, or PipeWire unreachable at startup).
     speech: Option<Arc<Speech>>,
@@ -443,15 +483,20 @@ pub struct Engine {
     lock_source: OnceLock<Arc<dyn cosmo_gate::LockSource>>,
     /// The desktop, for checking a held call's target.
     surroundings: OnceLock<Arc<dyn Surroundings>>,
-    /// What is kept about each held call, by token.
-    held: Mutex<HashMap<String, HeldCall>>,
+    /// What is kept about each held call, by token. A hold is listed once it
+    /// is in here ([`listed`]).
+    held: Arc<Mutex<HashMap<String, HeldCall>>>,
     /// Set by [`Engine::shared`]: a task can only carry on if the engine can
     /// be handed to it.
     myself: OnceLock<Weak<Engine>>,
     focus_wait: OnceLock<(Duration, Duration)>,
-    /// Approved calls still waiting for their window, by token: a cancel
-    /// reaches them until they run.
-    waiting: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    /// Holds a carried-on task back before it starts (tests).
+    carry_on_pause: OnceLock<Arc<tokio::sync::Notify>>,
+    /// Holds back the record of an approved call that didn't run (tests).
+    refusal_pause: OnceLock<Arc<tokio::sync::Notify>>,
+    /// Approved calls that haven't run yet, by token: a Stop, a new
+    /// instruction or a cancel calls them off.
+    approved: Mutex<HashMap<String, oneshot::Sender<&'static str>>>,
 }
 
 impl Engine {
@@ -464,10 +509,11 @@ impl Engine {
         let tasks = Arc::new(Tasks::new());
         let gate = Arc::new(Gate::new());
         let state = Arc::new(StateCell::new(events.clone()));
-        let (in_hand, held) = (Arc::clone(&tasks), Arc::clone(&gate));
+        let held = Arc::new(Mutex::new(HashMap::new()));
+        let (in_hand, parked, noted) = (Arc::clone(&tasks), Arc::clone(&gate), Arc::clone(&held));
         state.set_resting(move || {
             in_hand.state().unwrap_or_else(|| {
-                if held.pending().is_empty() {
+                if listed(&parked, &noted).is_empty() {
                     State::Idle
                 } else {
                     State::Waiting
@@ -486,10 +532,12 @@ impl Engine {
             lock_tracker: OnceLock::new(),
             lock_source: OnceLock::new(),
             surroundings: OnceLock::new(),
-            held: Mutex::new(HashMap::new()),
+            held,
             myself: OnceLock::new(),
             focus_wait: OnceLock::new(),
-            waiting: Mutex::new(HashMap::new()),
+            carry_on_pause: OnceLock::new(),
+            refusal_pause: OnceLock::new(),
+            approved: Mutex::new(HashMap::new()),
             cfg,
             gate,
             state,
@@ -501,6 +549,7 @@ impl Engine {
             tools: Mutex::new(None),
             agent_tools: std::sync::atomic::AtomicUsize::new(0),
             history: Mutex::new(Vec::new()),
+            history_writes: AtomicU64::new(0),
             speech: None,
             speech_absent: "built without the `speech` feature".into(),
             #[cfg(feature = "ears")]
@@ -914,6 +963,26 @@ impl Engine {
         let _ = self.focus_wait.set((wait, settle));
     }
 
+    /// Keep each carried-on task from starting until `resume` is notified, so
+    /// a test can act between the action and the rest of its task.
+    #[doc(hidden)]
+    pub fn pause_carry_on(&self, resume: Arc<tokio::sync::Notify>) {
+        let _ = self.carry_on_pause.set(resume);
+    }
+
+    /// Keep the refusal of an approved call from being recorded until `resume`
+    /// is notified, so a test can act between the two.
+    #[doc(hidden)]
+    pub fn pause_refusal(&self, resume: Arc<tokio::sync::Notify>) {
+        let _ = self.refusal_pause.set(resume);
+    }
+
+    /// How many holds have what they act on noted (tests).
+    #[doc(hidden)]
+    pub fn noted_holds(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
     /// Hold `tool` with `args`, noting what it would act on, as a task does
     /// when the gate holds its call; there's no task to carry on afterwards.
     pub async fn hold(&self, tool: &str, args: serde_json::Value) -> String {
@@ -955,7 +1024,7 @@ impl Engine {
     }
 
     /// Remove a held action without running it, and say so. True when it
-    /// was pending.
+    /// was pending. Call with [`Tasks::commit`] held.
     fn drop_hold(&self, token: &str, why: &str) -> bool {
         let ok = self.gate.reject(token);
         if ok {
@@ -971,7 +1040,7 @@ impl Engine {
             });
             // Nothing left to wait on: leave Waiting, or the next turn
             // starts from a state that is no longer true.
-            if self.gate.pending().is_empty() && self.state() == State::Waiting {
+            if listed(&self.gate, &self.held).is_empty() && self.state() == State::Waiting {
                 self.set_state(self.state.resting());
             }
         }
@@ -993,10 +1062,28 @@ impl Engine {
             .count() as u32
     }
 
-    /// Take back an approval while its call still waits for the window.
-    fn cancel_waiting(&self, token: &str) -> bool {
-        let waiting = self.waiting.lock().unwrap().remove(token);
-        waiting.is_some_and(|cancel| cancel.send(()).is_ok())
+    /// Take back an approval before its call runs, and record that at once,
+    /// so no later turn reads anything else. True when there was one. Call
+    /// with [`Tasks::commit`] held.
+    fn call_off(&self, token: &str, why: &'static str) -> bool {
+        let Some(tell) = self.approved.lock().unwrap().remove(token) else {
+            return false;
+        };
+        self.settle_hold(
+            token,
+            &format!("NOT RUN: the held action was cancelled ({why})."),
+        );
+        // Nobody listening means whoever asked went away with it.
+        let _ = tell.send(why);
+        true
+    }
+
+    /// [`Engine::call_off`] for every approved call that hasn't run.
+    fn call_off_all(&self, why: &'static str) {
+        let tokens: Vec<String> = self.approved.lock().unwrap().keys().cloned().collect();
+        for token in tokens {
+            self.call_off(&token, why);
+        }
     }
 
     /// Stop (`docs/task-control.md`): cancel the task in hand and any held
@@ -1009,6 +1096,7 @@ impl Engine {
         let task = self.tasks.state().is_some() || self.state.speaking();
         self.tasks.cut(true);
         self.interrupt_speech();
+        self.call_off_all(STOPPED_IT);
         let holds = self.drop_holds("stopped");
         // A recording carries on: its state is the ears' to end.
         if self.state() != State::Listening {
@@ -1058,6 +1146,7 @@ impl Engine {
         }
         self.tasks.cut(false);
         self.interrupt_speech();
+        self.call_off_all(NEW_INSTRUCTION);
         self.drop_holds("replaced by a new instruction");
         Some(self.tasks.watch(self.deadline()))
     }
@@ -1107,6 +1196,7 @@ impl Engine {
             .filter(|p| now.saturating_sub(p.parked_at_ms) > max_age.as_millis() as u64)
             .map(|p| p.token)
             .collect();
+        let _commit = self.tasks.commit();
         let n = stale
             .iter()
             .filter(|t| self.drop_hold(t, "expired: not confirmed in time"))
@@ -1126,7 +1216,10 @@ impl Engine {
             Command::Say { text } => self.say(text).await,
             Command::Confirm { token } => self.confirm(token).await,
             Command::Cancel { token } => {
-                let ok = self.drop_hold(&token, "rejected") || self.cancel_waiting(&token);
+                let ok = {
+                    let _commit = self.tasks.commit();
+                    self.drop_hold(&token, "rejected") || self.call_off(&token, CANCELLED_IT)
+                };
                 Response::Cancelled {
                     ok,
                     reason: (!ok).then(|| "no pending hold with that token".to_string()),
@@ -1321,7 +1414,9 @@ impl Engine {
                 // The conversation so far belongs to the old model.
                 if !same {
                     self.ai.recovery.lock().unwrap().leaving(&old);
-                    self.history.lock().unwrap().clear();
+                    let mut history = self.history.lock().unwrap();
+                    history.clear();
+                    self.history_writes.fetch_add(1, Ordering::SeqCst);
                 }
                 tracing::info!(provider, model, "reasoning switched");
                 let model = cosmo_reason::provider::Endpoint::resolve(
@@ -1397,16 +1492,7 @@ impl Engine {
             // Set by build.rs; absent in a build without git.
             commit: option_env!("COSMO_BUILD_COMMIT").map(str::to_owned),
             last_ai_failure: self.ai.recovery.lock().unwrap().last_failure.clone(),
-            pending_holds: self
-                .gate
-                .pending()
-                .into_iter()
-                .map(|p| PendingHold {
-                    token: p.token,
-                    action: p.description,
-                    parked_at_ms: p.parked_at_ms,
-                })
-                .collect(),
+            pending_holds: self.pending_ipc_holds(),
         }
     }
 
@@ -1753,8 +1839,20 @@ impl Engine {
                 return self.local_failure(source, &why);
             }
         }
-        match self.gate.confirm_utterance(&text, source) {
-            ConfirmResult::NeedsKey => {
+        // The approval is taken in hand in the same breath.
+        let heard = {
+            let commit = self.tasks.commit();
+            match self.gate.confirm_utterance(&text, source) {
+                ConfirmResult::Executed(parked) => Heard::Confirmed(
+                    parked.token.clone(),
+                    Box::new(self.take_in_hand(&commit, parked, &confirming)),
+                ),
+                ConfirmResult::NeedsKey => Heard::NeedsKey,
+                _ => Heard::Other,
+            }
+        };
+        match heard {
+            Heard::NeedsKey => {
                 // Heard on an open mic: it confirms nothing, and it must not
                 // reach the model dressed as the user's approval either.
                 self.interrupt_speech();
@@ -1763,10 +1861,9 @@ impl Engine {
                 }
                 return cosmo_ipc::TurnResult::ConfirmNeedsKey;
             }
-            ConfirmResult::Executed(parked) => {
+            Heard::Confirmed(token, approved) => {
                 self.interrupt_speech();
-                let token = parked.token.clone();
-                return match self.approve(parked, confirming).await {
+                return match self.approve(&token, *approved, confirming).await {
                     Approval::Ran { summary, continues } => {
                         cosmo_ipc::TurnResult::ConfirmedLocally {
                             token,
@@ -1778,7 +1875,7 @@ impl Engine {
                     Approval::Unknown(why) => failed(&why),
                 };
             }
-            _ => {}
+            Heard::Other => {}
         }
 
         // Reflex path: a safe verb, done locally, no model. Player controls,
@@ -1804,21 +1901,28 @@ impl Engine {
             return result;
         }
 
-        self.reason(task, source, Ask::Say(&text))
+        self.reason(task, source, Ask::Say(&text), None)
             .instrument(turn_span)
             .await
     }
 
     /// The reasoning path: the model and tool loop for a new request, or for
-    /// a task carrying on after its held call ran.
-    async fn reason(&self, task: Task, source: UtteranceSource, ask: Ask<'_>) -> TurnResult {
+    /// a task carrying on after its held call ran, which is already `in_hand`.
+    async fn reason(
+        &self,
+        task: Task,
+        source: UtteranceSource,
+        ask: Ask<'_>,
+        in_hand: Option<Working>,
+    ) -> TurnResult {
         // Reasoning path.
         let Some(tools) = self.tools.lock().unwrap().clone() else {
             // A local action that failed on the way here left `Acting`.
+            drop(in_hand);
             self.settle_state();
             return self.local_failure(source, "agent not connected — check `cosmo doctor`");
         };
-        let working = self.tasks.begin(&task, State::Thinking, true);
+        let working = in_hand.unwrap_or_else(|| self.tasks.begin(&task, State::Thinking, true));
 
         // Key resolution is lazy (first reasoning turn) — a locked keyring
         // at boot must not have killed the daemon (plan §1.4). A failure
@@ -1851,7 +1955,7 @@ impl Engine {
         {
             let _commit = self.tasks.commit();
             drop(working);
-            if !task.stopped() {
+            if task.superseded().is_none() {
                 self.tell(source, PROVIDER_CHANGED);
             }
             return failed(PROVIDER_CHANGED);
@@ -1872,7 +1976,24 @@ impl Engine {
 
         // The turn works on a copy; only what it adds is saved back, so what
         // a confirmed action records meanwhile is kept.
-        let mut history = self.history.lock().unwrap().clone();
+        let (mut history, writes) = {
+            let history = self.history.lock().unwrap();
+            (history.clone(), self.history_writes.load(Ordering::SeqCst))
+        };
+        // Something else has gone in since the call's result did, or it was
+        // cleared: there is nothing of this task's left to carry on, and it
+        // must not write into what came after.
+        if let Ask::CarryOn { history_writes, .. } = &ask
+            && *history_writes != writes
+        {
+            let _commit = self.tasks.commit();
+            drop(working);
+            if let Some(why) = task.superseded() {
+                return self.cut_off(&task, why, &[], &[]);
+            }
+            self.tell(source, DROPPED);
+            return failed(DROPPED);
+        }
         let before = history.len();
         let asides = self.asides.load(Ordering::SeqCst);
         // The reply is spoken as it streams, sentence by sentence (§5.3).
@@ -1999,17 +2120,28 @@ impl Engine {
             Err(why) => Some(*why),
             Ok(_) => task.superseded(),
         };
-        // A hold that could never run: approving it would only fail, so the
-        // user is told now and not asked.
-        let unreadable = match (&held, cut) {
-            (
-                Some(HeldCall {
+        // A hold that can't be approved: what the user is told now instead of
+        // being asked, and what the history records.
+        let dead = match (&outcome, cut) {
+            (Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })), None) => {
+                if !self.gate.pending().iter().any(|p| &p.token == token) {
+                    // Cancelled or expired before its target was noted.
+                    Some((
+                        "I didn't run that: it was cancelled.".to_owned(),
+                        "NOT RUN: the held action was cancelled.",
+                    ))
+                } else if let Some(HeldCall {
                     target: Err(why), ..
-                }),
-                None,
-            ) => Some(format!(
-                "I can't run that: I couldn't tell what it would act on ({why})."
-            )),
+                }) = &held
+                {
+                    Some((
+                        format!("I can't run that: I couldn't tell what it would act on ({why})."),
+                        "NOT RUN: it couldn't be told what the call would act on.",
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         // A task that was cut off isn't the provider failing.
@@ -2038,14 +2170,12 @@ impl Engine {
                     "NOT RUN: the held action was cancelled.",
                 );
             }
-            Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })) if unreadable.is_some() => {
-                self.gate.reject(token);
-                history::settle_held(
-                    &mut history,
-                    token,
-                    "NOT RUN: it couldn't be told what the call would act on.",
-                );
-                history.push(serde_json::json!({"role": "assistant", "content": unreadable}));
+            Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })) => {
+                if let Some((told, record)) = &dead {
+                    self.gate.reject(token);
+                    history::settle_held(&mut history, token, record);
+                    history.push(serde_json::json!({"role": "assistant", "content": told}));
+                }
             }
             Ok(_) => {}
         }
@@ -2057,13 +2187,16 @@ impl Engine {
         // Persist a bounded tail of the history (phase 5 replaces this).
         {
             let mut hist = self.history.lock().unwrap();
+            if history.len() > before {
+                self.history_writes.fetch_add(1, Ordering::SeqCst);
+            }
             hist.extend(history.drain(before..));
             let tail_from = tail_start(&hist, 20);
             hist.drain(0..tail_from);
         }
         // Kept before the history is visible to a confirmation.
         if let (None, None, Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })), Some(held)) =
-            (cut, &unreadable, &outcome, held)
+            (cut, &dead, &outcome, held)
         {
             self.held.lock().unwrap().insert(token.clone(), held);
         }
@@ -2089,7 +2222,7 @@ impl Engine {
         // Aloud only for a request that wasn't typed, after the model's words.
         let aloud = streamed && source != UtteranceSource::Typed;
         if let Some(stream) = spoken {
-            if let Some(told) = unreadable.as_ref().filter(|_| aloud) {
+            if let Some((told, _)) = dead.as_ref().filter(|_| aloud) {
                 stream.push(&format!(" {told}"));
             }
             stream.finish();
@@ -2122,8 +2255,8 @@ impl Engine {
                     held: self.pending_ipc_holds(),
                 }
             }
-            Ok(cosmo_reason::ToolOutcome::Held { .. }) if unreadable.is_some() => {
-                let told = unreadable.expect("checked by the guard");
+            Ok(cosmo_reason::ToolOutcome::Held { .. }) if dead.is_some() => {
+                let (told, _) = dead.expect("checked by the guard");
                 if aloud {
                     let _ = self.events.send(Event::Reply { text: told.clone() });
                 } else {
@@ -2170,8 +2303,7 @@ impl Engine {
     }
 
     fn pending_ipc_holds(&self) -> Vec<PendingHold> {
-        self.gate
-            .pending()
+        listed(&self.gate, &self.held)
             .into_iter()
             .map(|p| PendingHold {
                 token: p.token,
@@ -2214,9 +2346,21 @@ impl Engine {
             return Response::Error { message: why };
         }
         self.gate.begin_turn();
-        let result = self.gate.confirm_token(&token);
-        match result {
-            ConfirmResult::Executed(parked) => match self.approve(parked, task).await {
+        // The approval is taken in hand in the same breath.
+        let approved = {
+            let commit = self.tasks.commit();
+            match self.gate.confirm_token(&token) {
+                ConfirmResult::Executed(parked) => Some(self.take_in_hand(&commit, parked, &task)),
+                // Neither other answer comes from a token confirm; all are
+                // answered as unknown.
+                ConfirmResult::Unknown
+                | ConfirmResult::NonePending
+                | ConfirmResult::NotAConfirm
+                | ConfirmResult::NeedsKey => None,
+            }
+        };
+        match approved {
+            Some(approved) => match self.approve(&token, approved, task).await {
                 Approval::Ran { summary, continues } => Response::Confirm {
                     outcome: IpcConfirmOutcome::Executed {
                         token,
@@ -2229,11 +2373,7 @@ impl Engine {
                 },
                 Approval::Unknown(message) => Response::Error { message },
             },
-            ConfirmResult::Unknown | ConfirmResult::NonePending => Response::Confirm {
-                outcome: IpcConfirmOutcome::Unknown,
-            },
-            // Neither comes from a token confirm; answered as unknown.
-            ConfirmResult::NotAConfirm | ConfirmResult::NeedsKey => Response::Confirm {
+            None => Response::Confirm {
                 outcome: IpcConfirmOutcome::Unknown,
             },
         }
@@ -2250,17 +2390,46 @@ impl Engine {
         (pane.command == "cosmo").then(|| OWN_PANE.to_owned())
     }
 
+    /// Take a call the gate has just released in hand, in the same hold of
+    /// [`Tasks::commit`] as the release, so a Stop, a new instruction or a
+    /// cancel never finds it in neither place. `None` if nothing is noted
+    /// about it.
+    fn take_in_hand(
+        &self,
+        commit: &MutexGuard<'_, ()>,
+        parked: ParkedCall,
+        task: &Task,
+    ) -> Option<Approved> {
+        let held = self.held.lock().unwrap().remove(&parked.token)?;
+        let working = self
+            .tasks
+            .begin_committed(commit, task, State::Acting, true);
+        let (call_off, called_off) = oneshot::channel();
+        self.approved
+            .lock()
+            .unwrap()
+            .insert(parked.token.clone(), call_off);
+        Some(Approved {
+            parked,
+            held,
+            working,
+            called_off,
+        })
+    }
+
     /// Run an approved call, apart from whoever asked: a client that goes
     /// away (Ctrl-C on `cosmo confirm`) takes neither the action nor the task
     /// with it.
-    async fn approve(&self, parked: ParkedCall, task: Task) -> Approval {
-        let Some(engine) = self.myself.get().and_then(Weak::upgrade) else {
-            return self.run_confirmed(parked, task).await;
+    async fn approve(&self, token: &str, approved: Option<Approved>, task: Task) -> Approval {
+        let Some(approved) = approved else {
+            return Approval::NotRun("it isn't held any more".into());
         };
-        let token = parked.token.clone();
-        match tokio::spawn(async move { engine.run_confirmed(parked, task).await }).await {
+        let Some(engine) = self.myself.get().and_then(Weak::upgrade) else {
+            return self.run_confirmed(approved, task).await;
+        };
+        match tokio::spawn(async move { engine.run_confirmed(approved, task).await }).await {
             Ok(approval) => approval,
-            Err(error) => self.outcome_unknown(&token, &error),
+            Err(error) => self.outcome_unknown(token, &error),
         }
     }
 
@@ -2269,7 +2438,7 @@ impl Engine {
     fn outcome_unknown(&self, token: &str, error: &tokio::task::JoinError) -> Approval {
         tracing::error!(%error, "a confirmed call failed");
         const UNKNOWN: &str = "outcome unknown: Cosmo failed while running it";
-        self.waiting.lock().unwrap().remove(token);
+        self.approved.lock().unwrap().remove(token);
         let _commit = self.tasks.commit();
         self.settle_hold(
             token,
@@ -2288,20 +2457,54 @@ impl Engine {
     /// Check an approved call once more, run it, and start the rest of its
     /// task. Stop and the deadline cut it off; a new instruction doesn't, once
     /// the call is running.
-    async fn run_confirmed(&self, parked: ParkedCall, mut task: Task) -> Approval {
-        let Some(held) = self.held.lock().unwrap().remove(&parked.token) else {
-            return Approval::NotRun("it isn't held any more".into());
-        };
-        let working = self.tasks.begin(&task, State::Acting, false);
-        self.settle_hold(&parked.token, &history::confirmed_running(&parked.token));
+    async fn run_confirmed(&self, approved: Approved, mut task: Task) -> Approval {
+        let Approved {
+            parked,
+            held,
+            working,
+            mut called_off,
+        } = approved;
         {
             let _commit = self.tasks.commit();
-            if !task.stopped() {
+            if task.superseded().is_none() {
                 self.set_state(State::Acting);
             }
         }
-        if let Err(why) = self.ready(&parked, &held.target, &mut task).await {
+        let checked = tokio::select! {
+            biased;
+            Ok(why) = &mut called_off => Err(why.to_owned()),
+            checked = self.ready(&parked, &held.target, &mut task) => checked,
+        };
+        // From here on it either runs or it doesn't: nothing calls it off
+        // once it is running.
+        let starting = {
+            let commit = self.tasks.commit();
+            let still_approved = self.approved.lock().unwrap().remove(&parked.token);
+            match (still_approved, checked) {
+                // Whoever called it off has recorded that.
+                (None, checked) => Err(called_off
+                    .try_recv()
+                    .map(str::to_owned)
+                    .ok()
+                    .or(checked.err())
+                    .unwrap_or_else(|| CANCELLED_IT.into())),
+                (Some(_), Err(why)) => Err(why),
+                (Some(_), Ok(())) => match task.superseded() {
+                    Some(why) => Err(cut_short(why)),
+                    None => {
+                        self.settle_hold(&parked.token, &history::confirmed_running(&parked.token));
+                        working.set(&commit, &task, State::Acting, false);
+                        self.set_state(State::Acting);
+                        Ok(())
+                    }
+                },
+            }
+        };
+        if let Err(why) = starting {
             drop(working);
+            if let Some(resume) = self.refusal_pause.get() {
+                resume.notified().await;
+            }
             self.refuse(&parked.token, &why, &task);
             return Approval::NotRun(why);
         }
@@ -2334,7 +2537,6 @@ impl Engine {
         let next = held.task.filter(|_| outcome.is_ok());
         let commit = self.tasks.commit();
         let in_history = self.settle_hold(&parked.token, &record);
-        drop(working);
         let _ = self.events.send(Event::HoldResolved {
             token: parked.token.clone(),
             executed,
@@ -2354,18 +2556,25 @@ impl Engine {
         });
         let continues = match (next, engine) {
             (Some(next), Some(engine)) if why_not.is_none() => {
-                // Shown before the answer goes out, so a client following the
-                // task doesn't take a moment's rest for its end.
+                // In hand and shown before the lock is let go and the answer
+                // goes out, so a Stop finds it and a client following the task
+                // doesn't take a moment's rest for its end.
+                working.set(&commit, &task, State::Thinking, true);
                 self.set_state(State::Thinking);
                 let ran = parked.tool.clone();
+                let history_writes = self.history_writes.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let source = next.source;
                     let ask = Ask::CarryOn {
                         task: Box::new(next),
                         ran,
+                        history_writes,
                     };
+                    if let Some(resume) = engine.carry_on_pause.get() {
+                        resume.notified().await;
+                    }
                     // The result isn't logged: it can quote what the call read.
-                    engine.reason(task, source, ask).await;
+                    engine.reason(task, source, ask, Some(working)).await;
                     tracing::info!("carried-on task ended");
                 });
                 drop(commit);
@@ -2376,7 +2585,9 @@ impl Engine {
             }
             _ => false,
         };
-        drop(commit);
+        // Still under the lock, so nothing is said for a task that a Stop or a
+        // new instruction cuts meanwhile.
+        drop(working);
         match (why_not, outcome) {
             _ if task.stopped() => {}
             (Some((source, why_not)), _) => {
@@ -2384,7 +2595,6 @@ impl Engine {
                 self.tell(source, why_not);
             }
             (None, Err(Interruption::TooLong)) => {
-                let _commit = self.tasks.commit();
                 self.cut_off(
                     &task,
                     Interruption::TooLong,
@@ -2421,6 +2631,9 @@ impl Engine {
             .surroundings
             .get()
             .ok_or("Cosmo can't see the desktop")?;
+        // Now, so nobody is sent to another window for nothing, and again
+        // after the wait.
+        self.allowed_now(parked)?;
         if let Target::Focused(window) = held {
             let (wait, settle) = *self.focus_wait.get().unwrap_or(&FOCUS_WAIT);
             if !confirm::has_focus(window, surroundings.as_ref()).await {
@@ -2429,23 +2642,31 @@ impl Engine {
             }
             // Waiting for the user isn't the task's time.
             task.set_limit(wait + settle + self.deadline());
-            // A new instruction or a cancel ends the wait: nothing has run.
-            let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            self.waiting
-                .lock()
-                .unwrap()
-                .insert(parked.token.clone(), cancel);
-            let waited = tokio::select! {
-                biased;
-                _ = cancelled => Err("you cancelled it".to_owned()),
-                waited = task.run(
-                    true,
-                    confirm::wait_for_focus(window, surroundings.as_ref(), wait, settle),
-                ) => waited.map_err(cut_short).and_then(|w| w.map_err(str::to_owned)),
-            };
-            self.waiting.lock().unwrap().remove(&parked.token);
-            waited?;
+            // A new instruction ends the wait: nothing has run.
+            task.run(
+                true,
+                confirm::wait_for_focus(window, surroundings.as_ref(), wait, settle),
+            )
+            .await
+            .map_err(cut_short)??;
         }
+        self.allowed_now(parked)?;
+        let now = task
+            .run(true, self.observe(&parked.tool, &parked.args))
+            .await
+            .map_err(cut_short)?
+            .map_err(|why| format!("Cosmo couldn't check what it would act on: {why}"))?;
+        if let Some(why) = confirm::changed(held, &now) {
+            return Err(why.into());
+        }
+        match task.superseded() {
+            Some(why) => Err(cut_short(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// The screen's lock and the gate both still allow `parked`.
+    fn allowed_now(&self, parked: &ParkedCall) -> Result<(), String> {
         self.refresh_lock();
         if self.gate.lock_state() == LockState::Locked {
             return Err("the screen is locked".into());
@@ -2464,18 +2685,7 @@ impl Engine {
         {
             return Err("it isn't allowed while the screen may be locked".into());
         }
-        let now = task
-            .run(true, self.observe(&parked.tool, &parked.args))
-            .await
-            .map_err(cut_short)?
-            .map_err(|why| format!("Cosmo couldn't check what it would act on: {why}"))?;
-        if let Some(why) = confirm::changed(held, &now) {
-            return Err(why.into());
-        }
-        match task.superseded() {
-            Some(why) => Err(cut_short(why)),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// An approved call that didn't run: say so, and why.

@@ -12,10 +12,12 @@ use std::time::Duration;
 use common::{Screen, window};
 use cosmo_audio::{AudioError, Clip, Outcome};
 use cosmo_daemon::engine::Engine;
+use cosmo_daemon::reflex::{Actuator, Reflex};
 use cosmo_daemon::speech::SpeechSink;
 use cosmo_gate::{LockState, UtteranceSource};
 use cosmo_ipc::{Command, ConfirmOutcome, Event, Response, State, TurnResult};
 use cosmo_reason::tools::{ToolHost, function_schema};
+use cosmo_reflex::{AppIndex, Intent, Matcher};
 use cosmo_tts::{LatencyClass, Pcm, Registry, TtsError, Voice, VoiceProvider};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -160,16 +162,18 @@ impl ToolHost for Tools {
             "click",
             "clipboard_get",
             "quick",
+            "danger",
         ]
         .iter()
         .map(|n| function_schema(n, n, json!({"type": "object", "properties": {}})))
         .collect()
     }
 
-    fn annotations_of(&self, _: &str) -> cosmo_gate::Annotations {
+    fn annotations_of(&self, name: &str) -> cosmo_gate::Annotations {
+        // `danger` is held, and checked against the focused window.
         cosmo_gate::Annotations {
-            read_only: true,
-            destructive: false,
+            read_only: name != "danger",
+            destructive: name == "danger",
         }
     }
 
@@ -235,6 +239,15 @@ impl VoiceProvider for FakeVoice {
     }
 }
 
+/// Reflex commands, which change nothing here.
+struct Still;
+
+impl Actuator for Still {
+    fn act<'a>(&'a self, _: &'a Intent) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async { Ok("done".into()) })
+    }
+}
+
 // --- the rig ---
 
 /// The provider settings in the environment are process-wide: tests take turns.
@@ -249,6 +262,8 @@ struct Rig {
     tools: Arc<Tools>,
     screen: Arc<Screen>,
     events: broadcast::Receiver<Event>,
+    /// The token last sent to `cosmo confirm` in the background.
+    last_token: Mutex<Option<String>>,
 }
 
 impl Rig {
@@ -281,6 +296,10 @@ impl Rig {
         }
         let tools = Arc::new(Tools::default());
         engine.attach_tools(Arc::clone(&tools) as Arc<dyn ToolHost>, 1);
+        engine.attach_reflex(Reflex::new(
+            Matcher::new(AppIndex::default()),
+            Arc::new(Still),
+        ));
         let engine = engine.shared();
         engine.set_focus_wait(WAIT, SETTLE);
         let screen = common::attach(&engine);
@@ -290,6 +309,7 @@ impl Rig {
             tools,
             screen,
             events,
+            last_token: Mutex::new(None),
         }
     }
 
@@ -313,6 +333,7 @@ impl Rig {
 
     fn confirm_in_background(&self, token: String) -> tokio::task::JoinHandle<Response> {
         let engine = Arc::clone(&self.engine);
+        *self.last_token.lock().unwrap() = Some(token.clone());
         tokio::spawn(async move { engine.handle(Command::Confirm { token }).await })
     }
 
@@ -361,6 +382,21 @@ impl Rig {
             }
         })
         .await;
+    }
+
+    /// `cosmo cancel` for the approved call, whose token the daemon took.
+    async fn cancel_approved(&mut self) {
+        let token = self
+            .last_token
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a confirmed token");
+        let answer = self.engine.handle(Command::Cancel { token }).await;
+        assert!(
+            matches!(answer, Response::Cancelled { ok: true, .. }),
+            "{answer:?}"
+        );
     }
 
     /// The last tool result the model was sent in request `n`.
@@ -948,4 +984,312 @@ async fn a_typed_request_is_not_answered_aloud_after_a_provider_switch() {
         let after = sink.played.load(Ordering::SeqCst);
         assert_eq!(after > before, spoken, "{source:?}: {before} then {after}");
     }
+}
+
+// --- between the action and the task that carries on ---
+
+/// Confirm the held reboot with the rest of its task kept from starting, then
+/// let `resume` start it.
+async fn confirmed_and_paused(rig: &mut Rig) -> Arc<Notify> {
+    let resume = Arc::new(Notify::new());
+    rig.engine.pause_carry_on(Arc::clone(&resume));
+    rig.turn("reboot the machine").await;
+    let token = rig.token();
+    rig.forget_events();
+    assert!(ran(&rig.confirm(&token).await), "the task carries on");
+    resume
+}
+
+/// The messages of request `n`, without the system prompt.
+fn messages(rig: &Rig, n: usize) -> Vec<Value> {
+    rig.requests.lock().unwrap()[n]["messages"]
+        .as_array()
+        .unwrap()[1..]
+        .to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_task_carries_on_stops_it() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Hello.")]).await;
+    let resume = confirmed_and_paused(&mut rig).await;
+
+    match within(rig.engine.handle(Command::Stop)).await {
+        Response::Stopped { task, .. } => assert!(task, "there was a task to stop"),
+        other => panic!("{other:?}"),
+    }
+    resume.notify_one();
+    rig.settle().await;
+    assert_eq!(rig.requests(), 1, "nothing was sent after the Stop");
+    assert_eq!(rig.state().await, State::Idle);
+
+    // What was saved is still a conversation the next message can follow.
+    rig.turn("hello there").await;
+    let sent = messages(&rig, 1);
+    let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harmless_command_before_the_task_carries_on_leaves_it_shown() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("All done.")]).await;
+    let resume = confirmed_and_paused(&mut rig).await;
+    rig.forget_events();
+
+    let result = rig.turn("volume up").await;
+    assert!(matches!(result, TurnResult::Reflexed { .. }), "{result:?}");
+    assert_eq!(rig.state().await, State::Thinking);
+    while let Ok(event) = rig.events.try_recv() {
+        assert!(
+            !matches!(event, Event::State { state: State::Idle }),
+            "the task is still in hand"
+        );
+    }
+    resume.notify_one();
+    assert_eq!(rig.reply().await, "All done.");
+}
+
+/// The replaced task mustn't write into the history of the one that replaced
+/// it: here that one is waiting on a hold of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_task_writes_nothing_into_the_new_ones_history() {
+    let _turn = exclusive().await;
+    let other = ("run_in_terminal", json!({"command": "systemctl poweroff"}));
+    let mut rig = Rig::new(vec![calls(&[reboot()]), calls(&[other]), says("All done.")]).await;
+    let resume = confirmed_and_paused(&mut rig).await;
+
+    rig.turn("shut it down instead").await;
+    let second = rig.token();
+    resume.notify_one();
+    rig.settle().await;
+
+    assert!(ran(&rig.confirm(&second).await));
+    resume.notify_one();
+    rig.settle().await;
+    let sent = messages(&rig, 2);
+    let last = sent.last().unwrap();
+    assert_eq!(last["role"], "tool", "{sent:#?}");
+    assert_eq!(last["content"], "run_in_terminal finished");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_task_announces_no_provider_change() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Hi.")]).await;
+    let resume = confirmed_and_paused(&mut rig).await;
+    let switched = rig
+        .engine
+        .handle(Command::ReasoningSet {
+            provider: "openrouter".into(),
+            model: String::new(),
+        })
+        .await;
+    assert!(matches!(switched, Response::ReasoningSet { .. }));
+    rig.turn("hello there").await;
+    rig.forget_events();
+
+    resume.notify_one();
+    rig.settle().await;
+    while let Ok(event) = rig.events.try_recv() {
+        assert!(!matches!(event, Event::Reply { .. }), "{event:?}");
+    }
+    assert_eq!(rig.requests(), 2);
+}
+
+// --- between a hold and the noting of what it acts on ---
+
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    Stop,
+    NewInstruction,
+    Cancel,
+    Expiry,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_not_offered_until_its_target_is_noted() {
+    let _turn = exclusive().await;
+    for meanwhile in [
+        Meanwhile::Stop,
+        Meanwhile::NewInstruction,
+        Meanwhile::Cancel,
+        Meanwhile::Expiry,
+    ] {
+        let mut rig = Rig::new(vec![calls(&[reboot()]), says("Right.")]).await;
+        let resume = Arc::new(Notify::new());
+        *rig.screen.pane_pause.lock().unwrap() = Some(Arc::clone(&resume));
+        let engine = Arc::clone(&rig.engine);
+        let turn = tokio::spawn(async move {
+            engine
+                .utterance("reboot the machine".into(), UtteranceSource::KeyHeld)
+                .await
+        });
+        within(rig.screen.pane_waiting.notified()).await;
+        let token = rig.token();
+        match rig.engine.handle(Command::Status).await {
+            Response::Status(s) => {
+                assert!(s.pending_holds.is_empty(), "not listed yet: {meanwhile:?}");
+                assert_ne!(s.state, State::Waiting);
+            }
+            other => panic!("{other:?}"),
+        }
+        match meanwhile {
+            Meanwhile::Stop => {
+                within(rig.engine.handle(Command::Stop)).await;
+            }
+            Meanwhile::NewInstruction => {
+                // It waits for the model, which the first task still has.
+                let engine = Arc::clone(&rig.engine);
+                tokio::spawn(async move {
+                    engine
+                        .utterance("never mind that".into(), UtteranceSource::KeyHeld)
+                        .await
+                });
+                // It has taken effect once the hold is gone.
+                within(async {
+                    while !rig.engine.gate().pending().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            Meanwhile::Cancel => {
+                let answer = rig.engine.handle(Command::Cancel { token }).await;
+                assert!(matches!(answer, Response::Cancelled { ok: true, .. }));
+            }
+            Meanwhile::Expiry => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                assert_eq!(rig.engine.expire_holds(Duration::ZERO), 1);
+            }
+        }
+        *rig.screen.pane_pause.lock().unwrap() = None;
+        resume.notify_one();
+        within(turn).await.unwrap();
+        rig.rests().await;
+
+        assert_eq!(rig.engine.noted_holds(), 0, "{meanwhile:?}");
+        assert!(rig.engine.gate().pending().is_empty());
+        while let Ok(event) = rig.events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    Event::Held { .. }
+                        | Event::State {
+                            state: State::Waiting
+                        }
+                ),
+                "{meanwhile:?}: {event:?}"
+            );
+        }
+        if !matches!(meanwhile, Meanwhile::NewInstruction) {
+            rig.turn("did it restart").await;
+        }
+        within(async {
+            while rig.requests() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let result = rig.tool_result(1);
+        assert!(result.starts_with("NOT RUN"), "{meanwhile:?}: {result}");
+        assert!(rig.tools.ran().is_empty());
+    }
+}
+
+// --- while an approved call waits for its window ---
+
+fn danger() -> (&'static str, Value) {
+    ("danger", json!({}))
+}
+
+/// Hold `danger`, approve it with another window in front, and leave it
+/// waiting.
+async fn waiting_for_focus(rig: &mut Rig) -> tokio::task::JoinHandle<Response> {
+    rig.turn("do the dangerous thing").await;
+    let token = rig.token();
+    rig.engine.set_focus_wait(PROMPT, SETTLE);
+    rig.switch_focus("w2");
+    rig.forget_events();
+    let confirm = rig.confirm_in_background(token);
+    assert!(rig.reply().await.starts_with("Switch back to"));
+    confirm
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_is_never_told_a_waiting_call_is_running() {
+    let _turn = exclusive().await;
+    for meanwhile in [
+        Meanwhile::Stop,
+        Meanwhile::NewInstruction,
+        Meanwhile::Cancel,
+    ] {
+        let mut rig = Rig::new(vec![calls(&[danger()]), says("Right.")]).await;
+        // The waiting task hasn't recorded anything yet when the model is
+        // next asked.
+        let resume = Arc::new(Notify::new());
+        rig.engine.pause_refusal(Arc::clone(&resume));
+        let confirm = waiting_for_focus(&mut rig).await;
+        match meanwhile {
+            Meanwhile::Stop => {
+                within(rig.engine.handle(Command::Stop)).await;
+            }
+            Meanwhile::Cancel => {
+                rig.cancel_approved().await;
+            }
+            _ => {}
+        }
+        rig.turn("did it work").await;
+        let result = rig.tool_result(1);
+        assert!(result.starts_with("NOT RUN"), "{meanwhile:?}: {result}");
+        resume.notify_one();
+        assert!(within(confirm).await.is_ok());
+        rig.switch_focus("w1");
+        rig.settle().await;
+        assert!(rig.tools.ran().is_empty(), "{meanwhile:?}");
+    }
+}
+
+/// Expiry is about holds nobody answered: an approved call has been.
+#[tokio::test(flavor = "multi_thread")]
+async fn expiry_leaves_an_approved_call_waiting() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[danger()]), says("Done.")]).await;
+    let confirm = waiting_for_focus(&mut rig).await;
+    assert_eq!(rig.engine.expire_holds(Duration::ZERO), 0);
+    rig.switch_focus("w1");
+    assert!(ran(&within(confirm).await.unwrap()));
+    assert_eq!(rig.tools.ran(), ["danger"]);
+}
+
+/// A locked screen is refused at once, not after waiting for a window nobody
+/// can switch to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_screen_is_refused_without_waiting_for_focus() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(Vec::new()).await;
+    rig.engine.set_focus_wait(PROMPT, SETTLE);
+    let token = rig.engine.hold("type_text", json!({"text": "hello"})).await;
+    rig.switch_focus("w2");
+    *rig.screen.lock.lock().unwrap() = LockState::Locked;
+    rig.forget_events();
+    let response = tokio::time::timeout(Duration::from_secs(2), rig.confirm(&token))
+        .await
+        .expect("no wait");
+    assert_eq!(refused(&response), "not run: the screen is locked");
+    assert_eq!(rig.reply().await, "I didn't run it: the screen is locked.");
+
+    // And it is still checked after the wait.
+    *rig.screen.lock.lock().unwrap() = LockState::Unlocked;
+    rig.switch_focus("w1");
+    let token = rig.engine.hold("type_text", json!({"text": "hello"})).await;
+    rig.switch_focus("w2");
+    rig.forget_events();
+    let confirm = rig.confirm_in_background(token);
+    assert!(rig.reply().await.starts_with("Switch back to"));
+    *rig.screen.lock.lock().unwrap() = LockState::Locked;
+    rig.switch_focus("w1");
+    let response = within(confirm).await.unwrap();
+    assert_eq!(refused(&response), "not run: the screen is locked");
+    assert!(rig.tools.ran().is_empty());
 }
