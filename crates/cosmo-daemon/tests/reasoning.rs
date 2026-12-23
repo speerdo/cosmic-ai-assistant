@@ -339,8 +339,8 @@ impl ToolHost for SlowTools {
 
 /// A new turn cancels the reasoning turn in flight: the old turn stops at
 /// its tool call instead of holding the reasoner, the new turn runs at
-/// once, and the abandoned turn leaves nothing in the history (no tool
-/// call without a result).
+/// once, and the history keeps the abandoned request with its call answered
+/// (`docs/task-control.md`; `tests/task_control.rs` covers the rest).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_turn_cancels_the_turn_in_flight() {
     let _turn = exclusive().await;
@@ -392,11 +392,13 @@ async fn a_new_turn_cancels_the_turn_in_flight() {
         "{first:?}"
     );
 
-    // The second request carries only the second turn.
+    // The second request carries the first one, closed: no tool call
+    // without a result.
     let bodies = bodies.lock().unwrap();
-    let sent = bodies[1]["messages"].to_string();
-    assert!(!sent.contains("tool_call"), "{sent}");
-    assert!(!sent.contains("do the slow thing"), "{sent}");
+    let sent = bodies[1]["messages"].as_array().unwrap();
+    assert_eq!(sent[1]["content"], "do the slow thing");
+    assert_eq!(sent[3]["tool_call_id"], "c1");
+    assert_eq!(sent[5]["content"], "never mind, hello");
 }
 
 #[tokio::test(flavor = "multi_thread")]

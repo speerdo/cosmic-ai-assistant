@@ -280,3 +280,32 @@ fn launching_in_a_new_workspace() {
         }
     }
 }
+
+#[test]
+fn stop_is_the_whole_utterance_or_nothing() {
+    for said in [
+        "Stop.",
+        "stop stop",
+        "Cancel",
+        "Cancel that",
+        "Hey Cosmo, stop",
+        "Please cancel it",
+        "OK, stop talking",
+        "Cancel everything",
+    ] {
+        assert!(crate::is_stop(said), "{said}");
+    }
+    for said in [
+        "",
+        "please",
+        "stop the music",
+        "stop playing",
+        "don't stop",
+        "cancel my subscription",
+        "stop the timer and open Firefox",
+        "non-stop",
+        "confirm",
+    ] {
+        assert!(!crate::is_stop(said), "{said}");
+    }
+}

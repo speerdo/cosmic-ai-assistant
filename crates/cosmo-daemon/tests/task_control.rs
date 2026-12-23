@@ -1,0 +1,855 @@
+//! Stop, the task deadline and what an interrupted task leaves behind
+//! (`docs/task-control.md`), through the engine, against a fake provider,
+//! tools, actuator and audio sink.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cosmo_audio::{AudioError, Clip, Outcome};
+use cosmo_config::Config;
+use cosmo_daemon::engine::Engine;
+use cosmo_daemon::reflex::{Actuator, Reflex};
+use cosmo_daemon::speech::SpeechSink;
+use cosmo_gate::{LockState, UtteranceSource};
+use cosmo_ipc::{Command, ConfirmOutcome, Event, Response, State, TurnResult};
+use cosmo_reason::tools::{ToolHost, function_schema};
+use cosmo_reflex::{AppIndex, Intent, Matcher};
+use cosmo_tts::{LatencyClass, Pcm, Registry, TtsError, Voice, VoiceProvider};
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+
+/// How long anything that should be immediate may take.
+const PROMPT: Duration = Duration::from_secs(5);
+
+// --- the fake provider ---
+
+/// What the fake provider does with one chat request.
+enum Step {
+    /// Stream these payloads and finish.
+    Stream(Vec<String>),
+    /// Start the response and then go quiet.
+    Hang,
+}
+
+#[derive(Default)]
+struct Api {
+    /// Chat request bodies, in order.
+    bodies: Mutex<Vec<Value>>,
+    asked: Notify,
+}
+
+impl Api {
+    fn requests(&self) -> usize {
+        self.bodies.lock().unwrap().len()
+    }
+
+    /// The messages of request `n`, without the system prompt.
+    fn messages(&self, n: usize) -> Vec<Value> {
+        self.bodies.lock().unwrap()[n]["messages"]
+            .as_array()
+            .unwrap()[1..]
+            .to_vec()
+    }
+}
+
+async fn fake_api(steps: Vec<Step>) -> (String, Arc<Api>) {
+    let api = Arc::new(Api::default());
+    let seen = Arc::clone(&api);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut steps = steps.into_iter();
+        let mut hung = Vec::new();
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut one = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read_exact(&mut one).await.is_err() {
+                    break;
+                }
+                head.push(one[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            let _ = sock.read_exact(&mut body).await;
+            let Some(step) = steps.next() else { continue };
+            seen.bodies
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await;
+            match step {
+                Step::Stream(payloads) => {
+                    for p in payloads {
+                        let _ = sock.write_all(format!("data: {p}\n\n").as_bytes()).await;
+                    }
+                    let _ = sock.write_all(b"data: [DONE]\n\n").await;
+                    let _ = sock.shutdown().await;
+                }
+                Step::Hang => hung.push(sock),
+            }
+            seen.asked.notify_one();
+        }
+    });
+    (format!("http://{addr}"), api)
+}
+
+fn chunk(delta: Value, finish: Option<&str>) -> String {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+}
+
+/// A response asking for `calls`, as (tool, arguments).
+fn calls(calls: &[(&str, Value)]) -> Step {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            json!({"index": i, "id": format!("c{i}"), "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}})
+        })
+        .collect();
+    Step::Stream(vec![
+        chunk(json!({"tool_calls": tool_calls}), None),
+        chunk(json!({}), Some("tool_calls")),
+    ])
+}
+
+fn says(text: &str) -> Step {
+    Step::Stream(vec![
+        chunk(json!({"content": text}), None),
+        chunk(json!({}), Some("stop")),
+    ])
+}
+
+/// A call the gate holds.
+fn reboot() -> (&'static str, Value) {
+    ("run_in_terminal", json!({"command": "systemctl reboot"}))
+}
+
+// --- the fake tools, actuator and sink ---
+
+#[derive(Default)]
+struct Tools {
+    /// Calls that started, by tool name.
+    ran: Mutex<Vec<String>>,
+    /// Calls to these tools never return.
+    stuck: Mutex<Vec<&'static str>>,
+    /// Lets a `gated` call return.
+    release: Notify,
+    started: Notify,
+    /// Set when a stuck call is dropped.
+    dropped: Arc<AtomicBool>,
+}
+
+struct OnDrop(Arc<AtomicBool>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Tools {
+    fn ran(&self) -> Vec<String> {
+        self.ran.lock().unwrap().clone()
+    }
+}
+
+impl ToolHost for Tools {
+    fn tool_schemas(&self) -> Vec<Value> {
+        ["quick", "slow", "gated", "run_in_terminal"]
+            .iter()
+            .map(|n| function_schema(n, n, json!({"type": "object", "properties": {}})))
+            .collect()
+    }
+
+    fn annotations_of(&self, _: &str) -> cosmo_gate::Annotations {
+        cosmo_gate::Annotations {
+            read_only: true,
+            destructive: false,
+        }
+    }
+
+    fn execute(&self, name: &str, _: Value) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            self.ran.lock().unwrap().push(name.clone());
+            self.started.notify_one();
+            if self.stuck.lock().unwrap().contains(&name.as_str()) {
+                let _dropped = OnDrop(Arc::clone(&self.dropped));
+                std::future::pending::<()>().await;
+            }
+            if name == "gated" {
+                self.release.notified().await;
+            }
+            format!("{name} finished")
+        })
+    }
+}
+
+#[derive(Default)]
+struct Desktop {
+    acted: Mutex<Vec<Intent>>,
+    /// Actions never return.
+    stuck: AtomicBool,
+    /// Actions fail.
+    failing: AtomicBool,
+    started: Notify,
+}
+
+impl Desktop {
+    fn acted(&self) -> usize {
+        self.acted.lock().unwrap().len()
+    }
+}
+
+impl Actuator for Desktop {
+    fn act<'a>(&'a self, intent: &'a Intent) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            self.acted.lock().unwrap().push(intent.clone());
+            self.started.notify_one();
+            if self.stuck.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.failing.load(Ordering::SeqCst) {
+                return Err("no player".into());
+            }
+            Ok("done".into())
+        })
+    }
+}
+
+/// Clips never drain on their own: only `stop` ends them.
+#[derive(Default)]
+struct Sink {
+    played: AtomicUsize,
+    stops: AtomicUsize,
+    playing: Notify,
+    stop: Arc<Notify>,
+}
+
+impl SpeechSink for Sink {
+    fn play(&self, _: Clip) -> BoxFuture<'static, Result<Outcome, AudioError>> {
+        self.played.fetch_add(1, Ordering::SeqCst);
+        self.playing.notify_one();
+        let stop = Arc::clone(&self.stop);
+        Box::pin(async move {
+            stop.notified().await;
+            Ok(Outcome::Cancelled)
+        })
+    }
+
+    fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.stop.notify_waiters();
+    }
+}
+
+/// A voice that synthesizes a short silence for anything.
+struct FakeVoice;
+
+impl VoiceProvider for FakeVoice {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn list_voices(&self) -> Vec<Voice> {
+        Vec::new()
+    }
+    fn synthesize(&self, _: &str, _: &str) -> BoxFuture<'_, Result<Pcm, TtsError>> {
+        Box::pin(async { Ok(Pcm::new(24_000, vec![0.0; 240])) })
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn latency_class(&self) -> LatencyClass {
+        LatencyClass::Fast
+    }
+}
+
+fn voices() -> Registry {
+    let mut registry = Registry::new();
+    registry.register("fake", |_| Ok(Box::new(FakeVoice)));
+    registry
+}
+
+// --- the rig ---
+
+/// `COSMO_API_BASE` and `OPENAI_API_KEY` are process-wide: tests take turns.
+async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
+struct Rig {
+    engine: Arc<Engine>,
+    api: Arc<Api>,
+    tools: Arc<Tools>,
+    desktop: Arc<Desktop>,
+    events: broadcast::Receiver<Event>,
+}
+
+impl Rig {
+    async fn new(steps: Vec<Step>) -> Self {
+        Self::with(steps, Config::default(), None).await
+    }
+
+    async fn with(steps: Vec<Step>, cfg: Config, sink: Option<Arc<Sink>>) -> Self {
+        let (base, api) = fake_api(steps).await;
+        // SAFETY: tests serialize on `exclusive()`; nothing else reads these.
+        #[allow(unsafe_code)] // env writes are unsafe in Rust 2024; see SAFETY
+        unsafe {
+            std::env::set_var("COSMO_API_BASE", base);
+            std::env::set_var("OPENAI_API_KEY", "sk-test");
+        }
+        let (tx, events) = broadcast::channel::<Event>(256);
+        let mut engine = Engine::new(cfg, tx).await;
+        if let Some(sink) = sink {
+            engine.attach_speech_with(voices(), sink);
+        }
+        let tools = Arc::new(Tools::default());
+        engine.attach_tools(Arc::clone(&tools) as Arc<dyn ToolHost>, 1);
+        let desktop = Arc::new(Desktop::default());
+        engine.attach_reflex(Reflex::new(
+            Matcher::new(AppIndex::default()),
+            Arc::clone(&desktop) as Arc<dyn Actuator>,
+        ));
+        Self {
+            engine: Arc::new(engine),
+            api,
+            tools,
+            desktop,
+            events,
+        }
+    }
+
+    /// A turn said with the trigger key held, in the background.
+    fn say(&self, text: &str) -> JoinHandle<TurnResult> {
+        self.hear(text, UtteranceSource::KeyHeld)
+    }
+
+    fn hear(&self, text: &str, source: UtteranceSource) -> JoinHandle<TurnResult> {
+        let engine = Arc::clone(&self.engine);
+        let text = text.to_owned();
+        tokio::spawn(async move { engine.utterance(text, source).await })
+    }
+
+    /// Run a turn to its end.
+    async fn turn(&self, text: &str) -> TurnResult {
+        finished(self.say(text)).await
+    }
+
+    async fn stop(&self) -> (bool, u32) {
+        match self.engine.handle(Command::Stop).await {
+            Response::Stopped { task, holds } => (task, holds),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Wait for the next `n`th tool call to start.
+    async fn tool_started(&self) {
+        within(self.tools.started.notified()).await;
+    }
+
+    async fn state(&self) -> State {
+        match self.engine.handle(Command::Status).await {
+            Response::Status(s) => s.state,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn events(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+}
+
+async fn within<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PROMPT, f).await.expect("too slow")
+}
+
+async fn finished(turn: JoinHandle<TurnResult>) -> TurnResult {
+    within(turn).await.unwrap()
+}
+
+fn failed_with(result: &TurnResult, reason: &str) -> bool {
+    matches!(result, TurnResult::Failed { reason: r } if r == reason)
+}
+
+/// Every tool call in `messages` has exactly one result.
+fn assert_answered(messages: &[Value]) {
+    for call in messages
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+    {
+        let n = messages
+            .iter()
+            .filter(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"])
+            .count();
+        assert_eq!(n, 1, "{call} in {messages:#?}");
+    }
+}
+
+fn content(m: &Value) -> &str {
+    m["content"].as_str().unwrap_or("")
+}
+
+fn replies(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Reply { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+// --- Stop ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_provider_call() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![Step::Hang, says("Hello.")]).await;
+    let first = rig.say("plan my week");
+    within(rig.api.asked.notified()).await;
+
+    assert_eq!(rig.stop().await, (true, 0));
+    assert!(failed_with(&finished(first).await, "stopped"));
+    assert_eq!(rig.state().await, State::Idle);
+    assert!(replies(&rig.events()).is_empty());
+
+    rig.turn("hello there").await;
+    let sent = rig.api.messages(1);
+    assert_eq!(content(&sent[0]), "plan my week");
+    assert_eq!(sent[1]["role"], "assistant");
+    assert!(content(&sent[1]).contains("stopped me"), "{sent:?}");
+    assert_eq!(content(&sent[2]), "hello there");
+    assert_eq!(sent.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_tool_call() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![
+        calls(&[
+            ("quick", json!({})),
+            ("slow", json!({})),
+            ("gated", json!({})),
+        ]),
+        says("Hello."),
+    ])
+    .await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    let first = rig.say("do three things");
+    while rig.tools.ran().len() < 2 {
+        rig.tool_started().await;
+    }
+
+    assert_eq!(rig.stop().await, (true, 0));
+    assert!(failed_with(&finished(first).await, "stopped"));
+    assert!(
+        rig.tools.dropped.load(Ordering::SeqCst),
+        "the call is dropped"
+    );
+    assert_eq!(rig.tools.ran(), ["quick", "slow"], "nothing new started");
+
+    rig.turn("what happened").await;
+    let sent = rig.api.messages(1);
+    assert_answered(&sent);
+    assert_eq!(content(&sent[0]), "do three things");
+    assert_eq!(content(&sent[2]), "quick finished");
+    assert!(content(&sent[3]).contains("outcome unknown"), "{sent:?}");
+    assert!(content(&sent[4]).starts_with("NOT RUN"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_with_a_hold_pending() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Hello.")]).await;
+    rig.turn("reboot the machine").await;
+    let token = rig.engine.gate().pending()[0].token.clone();
+    rig.events();
+
+    assert_eq!(rig.stop().await, (false, 1));
+    assert!(rig.engine.gate().pending().is_empty());
+    assert_eq!(rig.state().await, State::Idle);
+    assert!(rig.events().iter().any(|e| matches!(
+        e,
+        Event::HoldResolved { token: t, executed: false, .. } if *t == token
+    )));
+    let confirm = rig.engine.handle(Command::Confirm { token }).await;
+    assert!(matches!(
+        confirm,
+        Response::Confirm {
+            outcome: ConfirmOutcome::Unknown
+        }
+    ));
+    assert!(rig.tools.ran().is_empty(), "never run");
+
+    rig.turn("did it restart").await;
+    let sent = rig.api.messages(1);
+    assert_answered(&sent);
+    assert!(content(&sent[2]).starts_with("NOT RUN"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_while_speaking() {
+    let _turn = exclusive().await;
+    let sink = Arc::new(Sink::default());
+    let cfg = Config {
+        voice_provider: "fake".into(),
+        ..Config::default()
+    };
+    let rig = Rig::with(
+        vec![says("One sentence here. Then another one. And a third.")],
+        cfg,
+        Some(Arc::clone(&sink)),
+    )
+    .await;
+    rig.turn("tell me something").await;
+    within(sink.playing.notified()).await;
+    while rig.state().await != State::Speaking {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stops = sink.stops.load(Ordering::SeqCst);
+
+    assert_eq!(rig.stop().await, (true, 0));
+    assert!(sink.stops.load(Ordering::SeqCst) > stops, "speech is cut");
+    let played = sink.played.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sink.played.load(Ordering::SeqCst), played, "no late audio");
+    assert_eq!(rig.state().await, State::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spoken_stop_needs_no_model_and_stop_the_music_is_a_player_command() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[("slow", json!({}))])]).await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    let first = rig.say("do the slow thing");
+    rig.tool_started().await;
+
+    let result = finished(rig.hear("Hey Cosmo, stop.", UtteranceSource::OpenMic)).await;
+    assert!(
+        matches!(
+            result,
+            TurnResult::Stopped {
+                task: true,
+                holds: 0
+            }
+        ),
+        "{result:?}"
+    );
+    assert!(failed_with(&finished(first).await, "stopped"));
+    assert_eq!(rig.api.requests(), 1, "no model for the stop");
+    assert_eq!(rig.desktop.acted(), 0);
+    assert!(replies(&rig.events()).is_empty(), "something was stopped");
+
+    let result = rig.turn("stop the music").await;
+    assert!(matches!(result, TurnResult::Reflexed { .. }), "{result:?}");
+    assert_eq!(rig.api.requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_works_while_paused_and_locked() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![
+        calls(&[("slow", json!({}))]),
+        calls(&[("slow", json!({}))]),
+    ])
+    .await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    for spoken in [false, true] {
+        let turn = rig.say("do the slow thing");
+        rig.tool_started().await;
+        rig.engine.handle(Command::Toggle).await;
+        rig.engine.gate().set_lock_state(LockState::Locked);
+        if spoken {
+            let result = finished(rig.say("cancel")).await;
+            assert!(matches!(result, TurnResult::Stopped { task: true, .. }));
+        } else {
+            assert_eq!(rig.stop().await, (true, 0));
+        }
+        assert!(failed_with(&finished(turn).await, "stopped"));
+        rig.engine.handle(Command::Toggle).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spoken_stop_with_nothing_to_stop_says_so_and_starts_nothing() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![]).await;
+    let result = rig.turn("stop").await;
+    assert!(
+        matches!(
+            result,
+            TurnResult::Stopped {
+                task: false,
+                holds: 0
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(replies(&rig.events()), ["Nothing to stop."]);
+    assert_eq!(rig.state().await, State::Speaking, "shown on the overlay");
+    assert_eq!((rig.api.requests(), rig.desktop.acted()), (0, 0));
+
+    // The command line prints its own line, so nothing is shown for it.
+    assert_eq!(rig.stop().await, (false, 0));
+    finished(rig.hear("stop", UtteranceSource::Typed)).await;
+    assert!(replies(&rig.events()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_local_action() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![]).await;
+    rig.desktop.stuck.store(true, Ordering::SeqCst);
+    let turn = rig.say("maximize this window");
+    within(rig.desktop.started.notified()).await;
+
+    assert_eq!(rig.stop().await, (true, 0));
+    assert!(failed_with(&finished(turn).await, "stopped"));
+    assert_eq!(rig.state().await, State::Idle);
+    assert_eq!(rig.api.requests(), 0, "a stopped action doesn't escalate");
+    assert!(
+        rig.events()
+            .iter()
+            .any(|e| matches!(e, Event::ToolFinished { ok: false, .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_confirmed_action() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Hello.")]).await;
+    rig.turn("reboot the machine").await;
+    let token = rig.engine.gate().pending()[0].token.clone();
+    rig.tools.stuck.lock().unwrap().push("run_in_terminal");
+    let engine = Arc::clone(&rig.engine);
+    let confirm = tokio::spawn(async move { engine.handle(Command::Confirm { token }).await });
+    rig.tool_started().await;
+    rig.events();
+
+    // A new instruction leaves it running.
+    rig.turn("hello there").await;
+    assert!(!rig.tools.dropped.load(Ordering::SeqCst));
+    assert!(!confirm.is_finished());
+
+    assert!(rig.stop().await.0);
+    let response = within(confirm).await.unwrap();
+    assert!(
+        matches!(&response, Response::Confirm { outcome: ConfirmOutcome::Executed { summary, .. } }
+            if summary.contains("outcome unknown")),
+        "{response:?}"
+    );
+    assert!(rig.tools.dropped.load(Ordering::SeqCst));
+    assert!(
+        rig.events()
+            .iter()
+            .any(|e| matches!(e, Event::HoldResolved { executed: true, .. }))
+    );
+}
+
+// --- a new instruction ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_remembers_the_finished_action() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![
+        calls(&[("quick", json!({})), ("slow", json!({}))]),
+        says("Right."),
+    ])
+    .await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    let first = rig.say("open the report and print it");
+    while rig.tools.ran().len() < 2 {
+        rig.tool_started().await;
+    }
+
+    let second = rig.turn("actually email it instead").await;
+    assert!(
+        matches!(&second, TurnResult::Completed { reply, .. } if reply == "Right."),
+        "{second:?}"
+    );
+    assert!(failed_with(&finished(first).await, "interrupted"));
+
+    let sent = rig.api.messages(1);
+    assert_answered(&sent);
+    assert_eq!(content(&sent[0]), "open the report and print it");
+    assert_eq!(content(&sent[2]), "quick finished");
+    assert!(content(&sent[3]).contains("outcome unknown"), "{sent:?}");
+    assert!(content(&sent[4]).contains("new instruction"), "{sent:?}");
+    assert_eq!(content(&sent[5]), "actually email it instead");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harmless_commands_leave_the_task_and_the_hold_alone() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![
+        calls(&[("gated", json!({}))]),
+        says("All done."),
+        calls(&[reboot()]),
+        says("Hello."),
+    ])
+    .await;
+    let harmless = ["pause", "next track", "volume down", "what time is it"];
+
+    let task = rig.say("do the long thing");
+    rig.tool_started().await;
+    for said in harmless {
+        let result = rig.turn(said).await;
+        assert!(matches!(result, TurnResult::Reflexed { .. }), "{said}");
+    }
+    rig.tools.release.notify_one();
+    let result = finished(task).await;
+    assert!(
+        matches!(&result, TurnResult::Completed { reply, .. } if reply == "All done."),
+        "{result:?}"
+    );
+
+    rig.turn("reboot the machine").await;
+    for said in harmless {
+        rig.turn(said).await;
+        assert_eq!(rig.engine.gate().pending().len(), 1, "{said}");
+    }
+    assert_eq!(rig.desktop.acted(), 8);
+
+    // Neither does a yes from an open mic, which confirms nothing.
+    let result = finished(rig.hear("yes", UtteranceSource::OpenMic)).await;
+    assert!(matches!(result, TurnResult::ConfirmNeedsKey), "{result:?}");
+    assert_eq!(rig.engine.gate().pending().len(), 1);
+
+    // Anything else clears it: the target may have changed.
+    rig.turn("maximize this window").await;
+    assert!(rig.engine.gate().pending().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_mic_yes_does_not_cancel_the_task() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![calls(&[("gated", json!({}))]), says("All done.")]).await;
+    let task = rig.say("do the long thing");
+    rig.tool_started().await;
+    finished(rig.hear("yes", UtteranceSource::OpenMic)).await;
+    rig.tools.release.notify_one();
+    assert!(matches!(finished(task).await, TurnResult::Completed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harmless_command_that_fails_goes_to_the_model_as_an_instruction() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![calls(&[("slow", json!({}))]), says("No player.")]).await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    rig.desktop.failing.store(true, Ordering::SeqCst);
+    let first = rig.say("do the slow thing");
+    rig.tool_started().await;
+
+    let second = rig.turn("pause").await;
+    assert!(
+        matches!(&second, TurnResult::Completed { reply, .. } if reply == "No player."),
+        "{second:?}"
+    );
+    assert!(failed_with(&finished(first).await, "interrupted"));
+}
+
+// --- the deadline ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deadline_stops_the_task_and_says_what_got_done() {
+    let _turn = exclusive().await;
+    let cfg = Config {
+        task_deadline_secs: 1,
+        ..Config::default()
+    };
+    let mut rig = Rig::with(
+        vec![
+            calls(&[("quick", json!({})), ("slow", json!({}))]),
+            says("Hello."),
+            Step::Hang,
+        ],
+        cfg,
+        None,
+    )
+    .await;
+    rig.tools.stuck.lock().unwrap().push("slow");
+    let started = Instant::now();
+    let result = rig.turn("do two things").await;
+    assert!(
+        matches!(&result, TurnResult::Failed { reason } if reason.starts_with("ran out of time")),
+        "{result:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(rig.tools.dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        replies(&rig.events()),
+        ["I ran out of time and stopped. Done: quick. Not finished: slow."]
+    );
+
+    rig.turn("hello there").await;
+    let sent = rig.api.messages(1);
+    assert_answered(&sent);
+    assert!(content(&sent[4]).contains("ran out of time"), "{sent:?}");
+
+    // Before any tool call.
+    rig.events();
+    rig.turn("and another").await;
+    assert_eq!(
+        replies(&rig.events()),
+        ["I ran out of time and stopped. I hadn't done anything yet."]
+    );
+}
+
+// --- latency ---
+
+/// Time from asking for Stop to the task having ended, with its call dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_latency() {
+    const RUNS: usize = 100;
+    let _turn = exclusive().await;
+    for during in ["provider", "tool"] {
+        let steps = (0..RUNS)
+            .map(|_| match during {
+                "provider" => Step::Hang,
+                _ => calls(&[("slow", json!({}))]),
+            })
+            .collect();
+        let rig = Rig::new(steps).await;
+        rig.tools.stuck.lock().unwrap().push("slow");
+        let mut took = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let turn = rig.say("do the slow thing");
+            match during {
+                "provider" => within(rig.api.asked.notified()).await,
+                _ => rig.tool_started().await,
+            }
+            let asked = Instant::now();
+            rig.stop().await;
+            let result = finished(turn).await;
+            took.push(asked.elapsed());
+            assert!(failed_with(&result, "stopped"), "{result:?}");
+        }
+        took.sort();
+        let (median, p99, max) = (took[RUNS / 2], took[RUNS * 99 / 100 - 1], took[RUNS - 1]);
+        eprintln!(
+            "stop during a {during} call, {RUNS} runs: median {median:?}, p99 {p99:?}, max {max:?}"
+        );
+        assert!(max < Duration::from_millis(500), "{max:?}");
+    }
+}
