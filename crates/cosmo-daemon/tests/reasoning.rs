@@ -485,3 +485,80 @@ async fn only_ai_success_clears_the_diagnosis() {
         }
     }
 }
+
+/// CAA-18: every place a hold is shown says what will run, taken from the
+/// parked arguments and not from what the model says about them; the same
+/// arguments then run, and the spelled-out text never goes to the provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_spelled_out_from_the_arguments_that_run() {
+    let _turn = exclusive().await;
+    let command = "systemctl reboot\n# \u{202e}txt.eton\u{1b}[2K";
+    let spelled = "Run in the terminal: systemctl reboot⟨newline⟩# ⟨U+202E⟩txt.eton⟨esc⟩[2K";
+    let (base, _, bodies) = fake_api_recording(vec![
+        vec![
+            chunk(json!({"content": "I'll just list your files."}), None),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "run_in_terminal",
+                        "arguments": json!({"command": command}).to_string()}}]}),
+                None,
+            ),
+            chunk(json!({}), Some("tool_calls")),
+        ],
+        vec![
+            chunk(json!({"content": "Nothing else."}), None),
+            chunk(json!({}), Some("stop")),
+        ],
+    ])
+    .await;
+    let (engine, tools, mut rx) = engine(&base).await;
+
+    let result = engine
+        .utterance("tidy up".into(), UtteranceSource::Typed)
+        .await;
+    let TurnResult::Completed { held, reply } = result else {
+        panic!("not held");
+    };
+    assert_eq!(held[0].action, "run_in_terminal");
+    assert_eq!(held[0].details.as_ref().unwrap().0, spelled);
+    assert!(
+        !reply.contains("systemctl"),
+        "the reply stays short: {reply}"
+    );
+
+    let Response::Status(status) = engine.handle(Command::Status).await else {
+        panic!("no status");
+    };
+    assert_eq!(status.pending_holds[0].details, held[0].details);
+    let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Held { details, .. } if details == &held[0].details)),
+        "{events:?}"
+    );
+
+    let response = engine
+        .handle(Command::Confirm {
+            token: held[0].token.clone(),
+        })
+        .await;
+    let Response::Confirm {
+        outcome: cosmo_ipc::ConfirmOutcome::Executed { details, .. },
+    } = response
+    else {
+        panic!("not run: {response:?}");
+    };
+    assert_eq!(details, held[0].details);
+    assert_eq!(
+        *tools.ran.lock().unwrap(),
+        [("run_in_terminal".to_owned(), json!({"command": command}))]
+    );
+
+    engine
+        .utterance("anything else?".into(), UtteranceSource::Typed)
+        .await;
+    let sent = serde_json::to_string(&*bodies.lock().unwrap()).unwrap();
+    assert!(sent.contains("anything else?"));
+    assert!(!sent.contains("Run in the terminal: "), "{sent}");
+}

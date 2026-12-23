@@ -28,6 +28,7 @@ use cosmo_mcp::McpHost;
 use cosmo_reason::secret::ProviderKey;
 use cosmo_reason::tools::ToolHost;
 
+use crate::hold_details;
 use crate::speech::{DefaultSpeechKey, Speech, SpeechSink, StateCell};
 use crate::toolhost::DaemonToolHost;
 
@@ -978,16 +979,7 @@ impl Engine {
             // Set by build.rs; absent in a build without git.
             commit: option_env!("COSMO_BUILD_COMMIT").map(str::to_owned),
             last_ai_failure: self.ai.recovery.lock().unwrap().last_failure.clone(),
-            pending_holds: self
-                .gate
-                .pending()
-                .into_iter()
-                .map(|p| PendingHold {
-                    token: p.token,
-                    action: p.description,
-                    parked_at_ms: p.parked_at_ms,
-                })
-                .collect(),
+            pending_holds: self.pending_ipc_holds(),
         }
     }
 
@@ -1332,6 +1324,7 @@ impl Engine {
             });
             self.set_state(State::Idle);
             return cosmo_ipc::TurnResult::ConfirmedLocally {
+                details: Some(hold_details::describe(&parked.tool, &parked.args)),
                 token: parked.token,
                 summary,
             };
@@ -1470,17 +1463,24 @@ impl Engine {
                 if let Some(speech) = &self.speech {
                     speech.play_phrase("confirm-hold");
                 }
+                let held = self.pending_ipc_holds();
+                let details = held
+                    .iter()
+                    .find(|h| h.token == token)
+                    .and_then(|h| h.details.clone());
+                let tool = hold_details::visible(&tool);
                 let action = format!("{tool} — confirm with: cosmo confirm {token}");
-                // The event carries the action alone; clients add their own
-                // confirm affordance (the CLI prints the command, the
-                // overlay will draw a button).
+                // The event carries what's held, not how to approve it:
+                // clients add their own confirm affordance (the CLI prints
+                // the command, the overlay draws a button).
                 let _ = self.events.send(Event::Held {
                     token: token.clone(),
-                    action: tool.clone(),
+                    action: tool,
+                    details,
                 });
                 cosmo_ipc::TurnResult::Completed {
                     reply: action,
-                    held: self.pending_ipc_holds(),
+                    held,
                 }
             }
             Ok(cosmo_reason::ToolOutcome::ToolRan { .. }) => {
@@ -1499,8 +1499,10 @@ impl Engine {
             .pending()
             .into_iter()
             .map(|p| PendingHold {
+                details: Some(hold_details::describe(&p.tool, &p.args)),
                 token: p.token,
-                action: p.description,
+                // The tool's name, which the model wrote.
+                action: hold_details::visible(&p.description),
                 parked_at_ms: p.parked_at_ms,
             })
             .collect()
@@ -1539,6 +1541,7 @@ impl Engine {
                 self.set_state(State::Idle);
                 Response::Confirm {
                     outcome: IpcConfirmOutcome::Executed {
+                        details: Some(hold_details::describe(&parked.tool, &parked.args)),
                         token: parked.token,
                         summary,
                     },

@@ -309,12 +309,66 @@ pub struct VoiceInfo {
     pub gender: Option<String>,
 }
 
+/// What a held call will do, spelled out by the daemon from the arguments that
+/// will run, on one line, with anything that could disguise it already
+/// escaped. It stays on this computer: `Debug` shows only its length, so it
+/// can't reach a log inside a result or an event.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HoldDetails(pub String);
+
+impl HoldDetails {
+    /// The text in about `max` characters, for a card or a notification. A
+    /// longer one loses its middle, on a line of its own that says how much
+    /// and where the rest is: the end of a command matters as much as its
+    /// start. The details hold no line breaks, so that line can't be faked,
+    /// and neither cut falls inside one of their `⟨…⟩` escapes.
+    pub fn fit(&self, max: usize) -> String {
+        let chars: Vec<char> = self.0.chars().collect();
+        if chars.len() <= max {
+            return self.0.clone();
+        }
+        let mut head = max * 2 / 3;
+        let mut tail = chars.len() - (max - head);
+        // A cut inside an escape moves to its edge, leaving more out.
+        if let Some((open, _)) = escape_around(&chars, head) {
+            head = open;
+        }
+        if let Some((_, close)) = escape_around(&chars, tail) {
+            tail = close;
+        }
+        let start: String = chars[..head].iter().collect();
+        let end: String = chars[tail..].iter().collect();
+        let left_out = tail - head;
+        let s = if left_out == 1 { "" } else { "s" };
+        format!("{start}\n[… {left_out} character{s} not shown: `cosmo status` shows all …]\n{end}")
+    }
+}
+
+/// Where the escape that a cut before `chars[at]` would split starts and ends.
+/// The brackets in the details are only ever an escape's: ones in the
+/// arguments are escaped themselves.
+fn escape_around(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    let open = chars[..at].iter().rposition(|&c| c == '⟨')?;
+    let close = open + chars[open..].iter().position(|&c| c == '⟩')? + 1;
+    (at < close).then_some((open, close))
+}
+
+impl std::fmt::Debug for HoldDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HoldDetails({} characters)", self.0.chars().count())
+    }
+}
+
 /// One entry of the pending-hold list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingHold {
     pub token: String,
     /// Human-readable description of the parked action.
     pub action: String,
+    /// What it will do. `None` from a daemon too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<HoldDetails>,
     /// Unix millis when it was parked.
     pub parked_at_ms: u64,
 }
@@ -351,6 +405,9 @@ pub enum TurnResult {
         token: String,
         /// What the confirmed action reported.
         summary: String,
+        /// What ran. `None` from a daemon too old to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
     },
     /// The turn was a whole-utterance confirm but no hold matched.
     ConfirmIgnored,
@@ -373,7 +430,13 @@ pub enum TurnResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfirmOutcome {
     /// Held action executed locally. No model round trip occurred.
-    Executed { token: String, summary: String },
+    Executed {
+        token: String,
+        summary: String,
+        /// What ran. `None` from a daemon too old to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
+    },
     /// No pending hold with that token.
     Unknown,
     /// The hold was already resolved or rejected.
@@ -422,7 +485,12 @@ pub enum Event {
         summary: String,
     },
     /// A gated call was parked awaiting local confirmation.
-    Held { token: String, action: String },
+    Held {
+        token: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
+    },
     /// A parked hold was resolved (confirmed → executed, or rejected).
     HoldResolved {
         token: String,
@@ -484,4 +552,41 @@ pub enum Event {
         ok: bool,
         detail: String,
     },
+}
+
+#[cfg(test)]
+mod hold_details_tests {
+    use super::HoldDetails;
+
+    fn fit(text: &str, max: usize) -> String {
+        HoldDetails(text.into()).fit(max)
+    }
+
+    fn cut(start: &str, left_out: &str, end: &str) -> String {
+        format!("{start}\n[… {left_out} not shown: `cosmo status` shows all …]\n{end}")
+    }
+
+    #[test]
+    fn one_missing_character_is_counted_as_one() {
+        assert_eq!(fit("abcdefghij", 9), cut("abcdef", "1 character", "hij"));
+        assert_eq!(fit("abcdefghij", 8), cut("abcde", "2 characters", "hij"));
+        assert_eq!(fit("abcdefghij", 10), "abcdefghij");
+    }
+
+    /// Half an escape reads as something else, so a cut moves out of one and
+    /// the count follows it.
+    #[test]
+    fn a_cut_never_falls_inside_an_escape() {
+        // 9 shown would be 6 and 3.
+        let head = "abcd⟨U+202E⟩efghijklmnop";
+        assert_eq!(fit(head, 9), cut("abcd", "17 characters", "nop"));
+        let tail = "abcdefghijklmnop⟨tab⟩q";
+        assert_eq!(fit(tail, 9), cut("abcdef", "15 characters", "q"));
+        // Both cuts in the one escape.
+        let both = "abcd⟨U+202E⟩efg";
+        assert_eq!(fit(both, 9), cut("abcd", "8 characters", "efg"));
+        // A cut at an escape's edge stays where it is.
+        let edge = "abcdef⟨tab⟩ghijkl⟨tab⟩xyz";
+        assert_eq!(fit(edge, 9), cut("abcdef", "16 characters", "xyz"));
+    }
 }
