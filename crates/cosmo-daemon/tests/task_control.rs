@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+
 use cosmo_audio::{AudioError, Clip, Outcome};
 use cosmo_config::Config;
 use cosmo_daemon::engine::Engine;
@@ -388,8 +390,10 @@ impl Rig {
             Matcher::new(AppIndex::default()),
             Arc::clone(&desktop) as Arc<dyn Actuator>,
         ));
+        let engine = engine.shared();
+        common::attach(&engine);
         Self {
-            engine: Arc::new(engine),
+            engine,
             api,
             tools,
             desktop,
@@ -1020,8 +1024,10 @@ async fn a_confirmed_action_is_remembered_by_a_turn_that_overlaps_it() {
         rig.turn("did it restart").await;
         let after = rig.api.messages(3);
         assert_answered(&after);
-        assert!(
-            content(&after[2]).starts_with("CONFIRMED by the user and run"),
+        // As the tool gave it, with no word of approval (CAA-13).
+        assert_eq!(
+            content(&after[2]),
+            "run_in_terminal finished",
             "action_ends_first={action_ends_first}: {after:#?}"
         );
         // While it ran, the model wasn't told it had not.

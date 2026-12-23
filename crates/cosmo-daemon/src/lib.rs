@@ -26,6 +26,7 @@ pub mod ears;
 pub const HOLD_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 mod ai_failure;
+pub mod confirm;
 pub mod engine;
 pub mod lock;
 pub mod reflex;
@@ -53,7 +54,8 @@ pub async fn run() -> anyhow::Result<()> {
     let (events_tx, _) = broadcast::channel::<Event>(256);
     let mut engine = engine::Engine::new(cfg.clone(), events_tx.clone()).await;
     let gate = attach_speech(&mut engine);
-    let engine = Arc::new(engine);
+    let engine = engine.shared();
+    engine.attach_surroundings(Arc::new(confirm::Desktop::new(&cfg.tmux_session)));
     attach_ears(&engine, gate, &cfg);
     // The reflex path: app index and a persistent window connection
     // (~150 ms). Blocking work, off the runtime's threads.
@@ -250,7 +252,9 @@ async fn serve(
                                 // command alone would hold every event until
                                 // after the response — which the CLI stops
                                 // reading at.
-                                allow_failure = matches!(req.cmd, cosmo_ipc::Command::Say { .. });
+                                // A client that subscribed with a blank line
+                                // first, as `cosmo confirm` does, can.
+                                allow_failure |= matches!(req.cmd, cosmo_ipc::Command::Say { .. });
                                 let handling = engine.handle(req.cmd);
                                 tokio::pin!(handling);
                                 let response = loop {

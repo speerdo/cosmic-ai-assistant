@@ -80,6 +80,7 @@ fn every_response_variant_round_trips() {
             result: TurnResult::ConfirmedLocally {
                 token: "38e1b3fb".into(),
                 summary: "ok".into(),
+                continues: false,
             },
         },
         Response::Said {
@@ -104,6 +105,7 @@ fn every_response_variant_round_trips() {
             outcome: ConfirmOutcome::Executed {
                 token: "38e1b3fb".into(),
                 summary: "installed".into(),
+                continues: true,
             },
         },
         Response::Confirm {
@@ -209,6 +211,7 @@ fn daemon_messages_round_trip() {
                 outcome: ConfirmOutcome::Executed {
                     token: "38e1b3fb".into(),
                     summary: "installed".into(),
+                    continues: true,
                 },
             },
         },

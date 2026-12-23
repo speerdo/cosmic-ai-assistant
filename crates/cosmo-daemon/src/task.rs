@@ -71,13 +71,10 @@ impl Tasks {
 
     /// A task that sees every cut made from now on, with `limit` to finish.
     pub fn watch(&self, limit: Duration) -> Task {
-        let now = Instant::now();
         Task {
             replaced: self.replaced.subscribe(),
             stopped: self.stopped.subscribe(),
-            deadline: now
-                .checked_add(limit)
-                .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60)),
+            deadline: after(limit),
         }
     }
 
@@ -114,6 +111,13 @@ impl Tasks {
     }
 }
 
+/// `limit` from now, or far enough to never come.
+fn after(limit: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(limit)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
+}
+
 /// One task in hand (see [`Tasks::begin`]).
 pub(crate) struct Working<'a> {
     tasks: &'a Tasks,
@@ -138,6 +142,16 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    /// How long it still has.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Give it `limit` from now instead, keeping what it has seen cut.
+    pub fn set_limit(&mut self, limit: Duration) {
+        self.deadline = after(limit);
+    }
+
     /// Whether its deadline has passed.
     pub fn expired(&self) -> bool {
         Instant::now() >= self.deadline

@@ -1,104 +1,94 @@
-# Carrying on after a confirmation (CAA-13, design)
+# Carrying on after a confirmation (CAA-13)
 
-Today a hold ends the task, and a confirmed call runs with no new lock check,
-and its output never reaches the model. This is the plan to change that.
+A confirmed call is checked again just before it runs, its result goes to the
+model like any other tool result, and the task carries on. `cosmo-gate` is
+unchanged: the gate's single-use token still decides what may be confirmed,
+and these checks are the daemon's.
 
-## 1. What is saved
+## What is kept with a hold
 
-In memory, one record per hold, next to the gate's parked call (tool and exact
-arguments): the history generation (bumped when the history is cleared), the
-time left, whether the request was typed or spoken, the loop's round and
-repeat counts (so the caps cover the whole task) and the target (§2). The
-messages are already in the history.
+In memory, beside the gate's parked call (tool and exact arguments): what the
+call would act on, the time the task had left, whether the request was typed
+or spoken, the loop's round and repeat counts (so the caps cover the whole
+task) and the provider's name and address. The messages are already in the
+history.
 
-Nothing goes to disk. A restart loses the hold, the record and the history, so
-nothing can run afterwards and `cosmo confirm` answers "no pending hold".
+Nothing goes to disk. A restart loses the hold and the history, so nothing can
+run afterwards and `cosmo confirm` answers "no pending hold".
 
-## 2. The target, and the check before the call
+## The check before the call
 
 Recorded at the hold and compared just before the call. On any difference, or
 if it can't be read, the call doesn't run and the user is told why.
 
-| Held call | Target | Not checked |
+| Held call | What must not have changed | Not checked |
 | --- | --- | --- |
-| `run_in_terminal` | Cosmo's tmux pane: id, running command, directory, cursor line. Screen focus is irrelevant | what it can't see: shell variables, aliases |
-| `dictate`, and agent input that names no window | the focused window: compositor identifier (to add to `cosmo-focus`), app id, title | what is under the point or element |
-| agent input that names a window (`window_id`, `app_id`, …) | that window in `list_windows`: id, app id, title | the same |
-| `clipboard_get` | a hash of the clipboard, taken locally at the hold | nothing |
-| any other held tool | treated as focused-window | its real target |
+| `run_in_terminal` | Cosmo's tmux pane: id, running command, directory, cursor line. Screen focus doesn't matter | what that doesn't show: shell variables, aliases |
+| agent input that names a window (`window_id`, `app_id`, …) | that window in `list_windows`: id, app id, title, and for `click`, `drag` and `scroll` its bounds, where reported | what is inside the window |
+| `clipboard_get` | a hash of the clipboard, taken on this computer | nothing |
+| everything else, including agent input that names no window | the focused window: compositor identifier, app id, title, and for `click`, `drag` and `scroll` its position and size | what is under the point or element; a tool's real target, if it isn't the focused window |
 
-Agent input is `click`, `drag`, `type_text`, `press_key`, `set_value` and
-`perform_action`. Content inside a window can change under the same title
-(a moved button, another text field); seeing that needs CAA-8 and CAA-9.
+Content inside a window can change under the same title (a moved button,
+another text field); seeing that needs CAA-8 and CAA-9. Position and size come
+from COSMIC's toplevel protocol: a compositor that doesn't report them leaves
+a moved window unnoticed. A terminal named by `tty`, `terminal_pid`,
+`terminal_command` or `terminal_cwd` can't be checked, so that call doesn't
+run.
 
 Also at that moment: a locked screen runs nothing, the gate's verdict is taken
-again (so screen tools need `Unlocked`), and a hold past 120 s is refused.
+again (so screen tools need an unlocked screen), and a hold past 120 s is
+refused.
 
-## 3. `cosmo confirm` and focus
+## `cosmo confirm` and focus
 
-The check stays exact: these calls run only while the recorded window is the
-focused one. If it isn't when the approval arrives, Cosmo shows "Switch back
-to <app>" and waits up to 10 s for the user to do so, then gives up. Stop or a
-new instruction ends the wait. Cosmo never moves focus itself, and no window
-is exempt. The overlay button takes no keyboard focus and a held-key "confirm"
-moves none, so neither waits (to verify on a real session).
+A call checked against the focused window runs only while that window has
+focus. If it hasn't when the approval arrives, Cosmo shows "Switch back to
+<app>, and I'll run it." and waits up to 10 s. The window has to keep focus
+for half a second, so passing over it with Alt-Tab doesn't count; lock,
+verdict and target are checked after the wait. Cosmo never moves focus itself.
 
-**This bends your "changed means cancelled" rule by those 10 s.** The strict
-alternative is that `cosmo confirm` refuses focused-window holds, leaving only
-the button and the key.
+The wait ends with nothing run on Stop, a new instruction, `cosmo cancel
+<token>`, or Ctrl-C in `cosmo confirm`.
 
-## 4. When `cosmo confirm` returns
+From Cosmo's own tmux pane, `cosmo confirm` of a terminal command is refused
+and the hold kept: the pane is busy running `cosmo confirm`, and the command
+would be typed into it.
 
-After the action, with the same response as today. The task then carries on in
-the background: overlay and speech get its reply or next hold as usual. The
-new CLI stays connected and prints events until the task ends or holds again.
-Older clients print the outcome and exit; older overlays and applets already
-handle the events. A refused call answers with the existing `AlreadyGone {
-reason }`. A spoken or typed "yes" behaves the same way.
+## After the action
 
-The result replaces "HELD" in the history as it came from the tool. It passes
-through the same `execute`, so the same filters and per-tool limits apply.
+`cosmo confirm` answers once the action has run, then keeps printing until the
+task replies, holds again or ends. Ctrl-C then ends only the printing. A
+spoken or typed "yes" behaves the same way. The answer says whether the task
+carries on (`continues`); older clients ignore it, and older overlays and
+applets already handle the events that follow. A refused call answers with an
+error starting "not run:".
 
-## 5. What else can happen
+The result replaces "HELD" in the history as it came from the tool, through
+the same filters and per-tool limits, with no wording about approval.
 
-| Event | While held | While the confirmed call runs | After the task resumes |
-| --- | --- | --- | --- |
-| New instruction (including a question the model must answer) | hold and record dropped | call finishes and is recorded; no resume | task replaced |
-| Volume, player, time or date | no effect | no effect | no effect |
-| Stop | hold and record dropped | cut, "outcome unknown" | task stopped |
-| Second confirm of the token | (first one wins) | "no pending hold" | "no pending hold" |
+The task gets the time it had left, at least 30 s (never more than
+`task_deadline_secs`). Waiting for the user costs none of it.
 
-Expiry drops both. An open-mic "yes" still confirms nothing.
+The task ends after the action, and the user is told, when:
 
-**Provider switched while held or running:** the call runs, the user is shown the
-outcome, and the task ends; nothing is sent to the new provider. **Model
-request fails on resume:** the user is told the action ran and wasn't checked.
+- the provider's name or address is no longer the one the task began with:
+  nothing is sent to it;
+- the held call has dropped out of the trimmed history.
 
-**Deadline:** the task gets the time it had left, at least 30 s (never more
-than `task_deadline_secs`).
+It also ends, as any task does, on Stop or a new instruction.
 
-**Evidence:** the prompt gains "say it worked only if a tool result shows it;
-otherwise say it ran and you couldn't check". This is an instruction to the
+If the model request after the action fails, the failure notice adds that the
+action had already run and couldn't be checked.
+
+The prompt says to claim success only when a tool result shows it, and
+otherwise to say it ran and couldn't be checked. That is an instruction to the
 model; the daemon can't enforce it.
 
-## 6. A second risky step
+## A second risky step
 
-The resumed loop runs the same gate on every call, so it parks a new hold with
+The resumed loop runs the same gate on every call, so a risky one is held with
 a new token. An approval removes one token, and what runs is the stored
-arguments, never a new message from the model. Test
-`one_approval_runs_one_call`: confirm A; the model then asks for A again, and
-then for A with other arguments. Each is held, the tool has run once, and the
-old token is unknown.
+arguments, never a new message from the model (`one_approval_runs_one_call`).
 
-The same-response rule stays: a risky call whose response says "confirmed" or
-"proceeding" is denied, not held. So the history gets the bare result, with no
-"CONFIRMED" wording for the model to echo.
-
-## Gate and open question
-
-No `cosmo-gate` change: `verdict_for_call` and the single-use `confirm_token`
-are enough, and the added checks live in the daemon.
-
-The hold shows only the tool name ("run_in_terminal"), so the user approves
-arguments they can't see. Should this card show them on the hold (locally
-only), or should that be its own card?
+A risky call whose response also says it was "confirmed" or is "proceeding" is
+refused, not held, as before. The user is told at the end of the reply.
