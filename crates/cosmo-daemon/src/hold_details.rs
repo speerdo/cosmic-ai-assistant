@@ -24,10 +24,8 @@ pub(crate) fn describe(tool: &str, args: &Value) -> HoldDetails {
         "scroll" => ("Scroll", None),
         "set_value" => ("Set a value", Some("value")),
         "perform_action" => ("Perform an action", Some("action")),
-        "clipboard_get" => (
-            "Read the clipboard and send what's in it to the AI provider",
-            None,
-        ),
+        // A confirmed read is only shown to the user, so this claims no more.
+        "clipboard_get" => ("Read the clipboard", None),
         _ => (tool, None),
     };
     let mut line = visible(verb);
@@ -138,11 +136,7 @@ mod tests {
                 json!({"element_index": 4, "value": "42"}),
                 "Set a value (element_index: 4): 42",
             ),
-            (
-                "clipboard_get",
-                json!({}),
-                "Read the clipboard and send what's in it to the AI provider",
-            ),
+            ("clipboard_get", json!({}), "Read the clipboard"),
             (
                 "example_tool",
                 json!({"paths": ["a", "b"], "force": true}),
