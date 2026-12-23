@@ -41,6 +41,19 @@ Not tested: the modified marker in COSMIC Text Editor and VSCodium, which needs 
 - `screenshot` crops using the window's bounds by its own description, and `list_windows` has none on COSMIC, so cropping to one window probably can't work. Untested.
 - The compositor advertises `ext_foreign_toplevel_image_capture_source_manager_v1` and `ext_image_copy_capture_manager_v1`, which are meant for capturing a single window. Untested.
 
+### Product question for P1-3: the permission prompt
+
+What xdg-desktop-portal 1.18.4 (the installed version) does, read from its `screenshot.c`, not tested:
+
+- **A "yes" sticks.** It's stored per app id, and later non-interactive captures skip the prompt.
+- **So does a "no".** Any answer from the prompt other than Allow is stored as "no", including the prompt being closed. From then on the portal refuses without asking again.
+- **A prompt still open stores nothing.** `computer-use-linux` gives up after about 20 s, but the prompt can be answered later and that answer still counts. Whether COSMIC ever closes an unanswered prompt by itself isn't known.
+- **An app the portal can't identify shares one entry with every other such app.** The prompt then says "Allow Applications to Take Screenshots?" and names nobody. Which id `cosmo.service` gets needs checking: if it has none, a "yes" for Cosmo is a "yes" for all of them.
+
+So one accidental "no" would turn Cosmo's screenshots off for good, with a timeout or a generic error as the only sign. P1-3 should detect a stored "no", say so, and explain how to undo it.
+
+Capturing a window straight from the compositor skips this prompt. If this spike ends up using it on a test window, that doesn't settle whether Cosmo should ship that way: it would mean reading windows without the consent step users expect.
+
 ## 4. One still to one vision model: synthetic check only
 
 This used a **headless browser render** of a test page (1350x900, one large Save button, almost nothing else on it), not a capture of a real window. It shows that the probe works and gives a best case. It doesn't show how the model does on a busy toolbar.
