@@ -41,16 +41,28 @@ Also at that moment: a locked screen runs nothing, the gate's verdict is taken
 again (so screen tools need an unlocked screen), and a hold past 120 s is
 refused.
 
+Agent input includes the window tools: `activate_window`, `move_window` and
+`resize_window` are checked by the window they name.
+
+## When a hold is offered
+
+A hold is listed, announced and shown as waiting only once what it would act on
+has been noted. If Stop, a new instruction, `cosmo cancel` or expiry gets there
+first, it is cancelled: the history says it didn't run and nothing is kept.
+
 ## `cosmo confirm` and focus
 
 A call checked against the focused window runs only while that window has
 focus. If it hasn't when the approval arrives, Cosmo shows "Switch back to
 <app>, and I'll run it." and waits up to 10 s. The window has to keep focus
-for half a second, so passing over it with Alt-Tab doesn't count; lock,
-verdict and target are checked after the wait. Cosmo never moves focus itself.
+for half a second, so passing over it with Alt-Tab doesn't count. The lock and
+the verdict are checked before the wait, so a locked screen is refused at once,
+and again after it, with the target. Cosmo never moves focus itself.
 
-The wait ends with nothing run on Stop, a new instruction, `cosmo cancel
-<token>`, or Ctrl-C in `cosmo confirm`.
+Until the call starts to run, Stop, a new instruction, `cosmo cancel <token>`
+or Ctrl-C in `cosmo confirm` (which sends that cancel) takes the approval back:
+nothing runs, and the history says so at once, before any later turn reads it.
+It reads "running now" only once it is.
 
 From Cosmo's own tmux pane, `cosmo confirm` of a terminal command is refused
 and the hold kept: the pane is busy running `cosmo confirm`, and the command
@@ -77,7 +89,11 @@ The task ends after the action, and the user is told, when:
   nothing is sent to it;
 - the held call has dropped out of the trimmed history.
 
-It also ends, as any task does, on Stop or a new instruction.
+It also ends, as any task does, on Stop or a new instruction. It is in hand
+from the moment the action ends, so there is no gap in which a Stop finds
+nothing. One that is stopped or replaced before it reaches the model announces
+nothing, and writes to the history only if the call's result is still the last
+thing in it.
 
 If the model request after the action fails, the failure notice adds that the
 action had already run and couldn't be checked. If Cosmo itself fails while

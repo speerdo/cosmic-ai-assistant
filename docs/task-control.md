@@ -101,7 +101,7 @@ stopped. With no task in hand it is `Waiting` if an action is held, else
 
 A held action is cancelled by Stop, by a new instruction, by `cosmo cancel`,
 or by expiry (120 s). Its history entry is rewritten from "HELD" to "NOT RUN".
-A confirmed one reads "running now" until it ends, then holds what the tool
-returned, and the task carries on ([details](confirm-continue.md)). Stop ends
+A confirmed one reads "running now" once its call starts, then holds what the
+tool returned, and the task carries on ([details](confirm-continue.md)). Stop ends
 it at any point; a new instruction ends it while it waits or after the action,
 but leaves a running action alone.

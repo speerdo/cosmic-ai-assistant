@@ -108,6 +108,9 @@ const AGENT_INPUT: &[&str] = &[
     "set_value",
     "perform_action",
     "scroll",
+    "activate_window",
+    "move_window",
+    "resize_window",
 ];
 
 fn set<'a>(args: &'a Value, names: &'a [&str]) -> impl Iterator<Item = &'a str> + 'a {
@@ -343,6 +346,9 @@ mod tests {
                 json!({"text": "a"}),
                 Kind::Focused { pointer: false },
             ),
+            ("activate_window", json!({"window_id": 3}), Kind::Named),
+            ("move_window", json!({"app_id": "editor"}), Kind::Named),
+            ("resize_window", json!({"title": "Notes"}), Kind::Named),
             (
                 "example_tool",
                 json!({"title": "x"}),
