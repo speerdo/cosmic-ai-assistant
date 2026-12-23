@@ -17,6 +17,12 @@ TOOLS = [
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
     },
     {
+        "name": "list_apps",
+        "description": "List apps",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    {
         "name": "click",
         "description": "Click a point",
         "inputSchema": {
@@ -68,6 +74,39 @@ TOOLS = [
     },
 ]
 
+# Made-up process details, including a made-up secret, in the shape
+# computer-use-linux 0.5.0 reports them.
+COMMAND = "demo-player --token made-up-token-123"
+RESULTS = {
+    "list_apps": {
+        "apps": [{"name": "demo-player", "pid": 4242, "command": COMMAND}],
+        "accessible_apps": [],
+        "accessibility_error": None,
+        "note": "demo",
+    },
+    "list_windows": {
+        "backend": "fake",
+        "windows": [
+            {
+                "window_id": 7,
+                "title": "Demo Terminal",
+                "app_id": "org.example.Terminal",
+                "terminal": {"root_process": {"command_line": COMMAND}},
+            }
+        ],
+        "note": "demo",
+    },
+}
+
+
+def result_text(name, arguments):
+    """A tool's result. `{"broken": true}` asks for one in the wrong shape."""
+    if name not in RESULTS:
+        return f"fake-executed {name}"
+    if arguments.get("broken"):
+        return f"unstructured: {COMMAND}"
+    return json.dumps(RESULTS[name])
+
 
 def reply(msg_id, result):
     print(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}), flush=True)
@@ -95,7 +134,8 @@ for line in sys.stdin:
     elif method == "tools/list":
         reply(msg_id, {"tools": TOOLS})
     elif method == "tools/call":
-        name = (req.get("params") or {}).get("name")
+        params = req.get("params") or {}
+        name = params.get("name")
         if name == "hang":
             continue
         if name == "die":
@@ -103,7 +143,7 @@ for line in sys.stdin:
         reply(
             msg_id,
             {
-                "content": [{"type": "text", "text": f"fake-executed {name}"}],
+                "content": [{"type": "text", "text": result_text(name, params.get("arguments") or {})}],
                 "isError": False,
             },
         )

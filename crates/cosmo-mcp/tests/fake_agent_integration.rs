@@ -17,6 +17,7 @@ fn test_config() -> Config {
         ],
         allowed_tools: vec![
             "list_windows".into(),
+            "list_apps".into(),
             "click".into(),
             "screenshot".into(),
             "press_key".into(),
@@ -98,7 +99,7 @@ async fn fake_agent_discovery_and_gate_mapping() {
         )
         .await
         .expect("registered tool must call");
-    assert!(result.contains("fake-executed list_windows"));
+    assert!(result.contains("Demo Terminal"));
 
     // Calling an unregistered tool is refused at the host, before any gate.
     let err = host
@@ -151,5 +152,37 @@ async fn a_dead_agent_is_respawned_on_the_next_call() {
         .call_agent_tool("list_windows", no_args())
         .await
         .expect("respawned agent must answer");
-    assert!(ok.contains("fake-executed list_windows"));
+    assert!(ok.contains("Demo Terminal"));
+}
+
+/// The fake agent's results carry a command line with a made-up secret. What
+/// the host returns goes to the model, so it must hold the names only.
+#[tokio::test]
+async fn command_lines_never_reach_the_model() {
+    let host = McpHost::connect(Arc::new(test_config())).await.unwrap();
+    for (tool, name) in [
+        ("list_apps", "demo-player"),
+        ("list_windows", "Demo Terminal"),
+    ] {
+        let text = host.call_agent_tool(tool, no_args()).await.expect(tool);
+        assert!(text.contains(name), "{tool}: {text}");
+        assert!(!text.contains("made-up-token-123"), "{tool}: {text}");
+        assert!(!text.contains("--token"), "{tool}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn output_in_the_wrong_shape_is_an_error_without_the_text() {
+    let host = McpHost::connect(Arc::new(test_config())).await.unwrap();
+    let broken = serde_json::json!({ "broken": true });
+    for tool in ["list_apps", "list_windows"] {
+        let err = host
+            .call_agent_tool(tool, broken.as_object().unwrap().clone())
+            .await
+            .expect_err(tool);
+        let shown = format!("{err} {err:?}");
+        assert!(shown.contains("unexpected format"), "{shown}");
+        assert!(!shown.contains("made-up-token-123"), "{shown}");
+        assert!(!shown.contains("unstructured"), "{shown}");
+    }
 }

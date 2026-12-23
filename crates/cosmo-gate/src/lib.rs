@@ -144,8 +144,10 @@ pub fn is_string_bearing(tool: &str) -> bool {
 }
 
 /// Tools that must refuse while the session is locked or when lock state is
-/// unknown (plan §1.2, invariant #10). Window *listing* (`list_windows`,
-/// `list_apps`) stays allowed: titles and app ids, not what's on screen.
+/// unknown (plan §1.2, invariant #10). *Listing* (`list_windows`,
+/// `list_apps`) stays allowed: window titles, app names and ids, and process
+/// ids, not what's on screen. The agent also reports command lines, which
+/// `cosmo-mcp` drops before anything sees the result.
 /// `get_app_state` reads the screen's contents as text, so it's here.
 ///
 /// The membership rule is exactly invariant #10's: **a tool belongs here if
