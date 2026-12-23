@@ -432,7 +432,7 @@ fn print_event(event: &Event) {
             println!(
                 "[hold] {}",
                 if *executed {
-                    format!("executed: {summary}")
+                    format!("confirmed: {summary}")
                 } else {
                     "rejected".into()
                 }

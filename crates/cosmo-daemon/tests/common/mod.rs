@@ -17,6 +17,8 @@ pub struct Screen {
     pub pane: Mutex<Pane>,
     pub clipboard: Mutex<String>,
     pub lock: Mutex<LockState>,
+    /// Set when the terminal pane can't be read.
+    pub pane_unreadable: Mutex<bool>,
 }
 
 impl Default for Screen {
@@ -31,6 +33,7 @@ impl Default for Screen {
             }),
             clipboard: Mutex::new("hello".into()),
             lock: Mutex::new(LockState::Unlocked),
+            pane_unreadable: Mutex::new(false),
         }
     }
 }
@@ -50,7 +53,12 @@ impl Surroundings for Screen {
     }
 
     fn pane(&self) -> BoxFuture<'_, Result<Option<Pane>, String>> {
-        Box::pin(async { Ok(Some(self.pane.lock().unwrap().clone())) })
+        Box::pin(async {
+            if *self.pane_unreadable.lock().unwrap() {
+                return Err("tmux didn't answer".into());
+            }
+            Ok(Some(self.pane.lock().unwrap().clone()))
+        })
     }
 
     fn clipboard(&self) -> BoxFuture<'_, Result<String, String>> {
