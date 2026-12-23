@@ -227,8 +227,7 @@ pub struct Engine {
     /// Numbers reflex tool calls for their events.
     reflex_calls: std::sync::atomic::AtomicU64,
     /// Sanitized diagnostic, retained through local turns until AI succeeds.
-    last_ai_failure: Mutex<Option<String>>,
-    previous_provider: Mutex<Option<String>>,
+    recovery: Mutex<crate::ai_failure::Recovery>,
     /// The reasoning client, created on the first reasoning turn (the key
     /// is resolved then, not at start-up) and kept: its HTTP connection
     /// stays warm instead of a TLS handshake per turn (phase-5 spec §5.2).
@@ -283,8 +282,7 @@ impl Engine {
             ears_absent: OnceLock::new(),
             reflex: OnceLock::new(),
             reflex_calls: std::sync::atomic::AtomicU64::new(0),
-            last_ai_failure: Mutex::new(None),
-            previous_provider: Mutex::new(None),
+            recovery: Mutex::default(),
             reasoner: tokio::sync::Mutex::new(None),
             last_usage: Mutex::new(None),
         }
@@ -847,23 +845,32 @@ impl Engine {
                 ),
             };
         }
-        let path = cosmo_config::config_path();
+        self.set_reasoning_at(&cosmo_config::config_path(), provider, model)
+            .await
+    }
+
+    async fn set_reasoning_at(
+        &self,
+        path: &std::path::Path,
+        provider: &str,
+        model: &str,
+    ) -> Response {
         let mut slot = self.reasoner.lock().await;
-        let old = self.reasoning_cfg.lock().unwrap().provider.clone();
-        let same = old == provider;
+        let old = self.reasoning_cfg.lock().unwrap().clone();
+        let same = old.provider == provider;
         let mut fields = vec![("provider", provider), ("model", model)];
         // Another provider: an endpoint or wire set for the old one would
         // send this one's requests to the wrong place.
         if !same {
             fields.extend([("api_base", ""), ("api_format", "")]);
         }
-        match cosmo_config::set_string_fields(&path, &fields) {
+        match cosmo_config::set_string_fields(path, &fields) {
             Ok(cfg) => {
                 *self.reasoning_cfg.lock().unwrap() = cfg;
                 *slot = None;
                 // The conversation so far belongs to the old model.
                 if !same {
-                    *self.previous_provider.lock().unwrap() = Some(old);
+                    self.recovery.lock().unwrap().leaving(&old);
                     self.history.lock().unwrap().clear();
                 }
                 tracing::info!(provider, model, "reasoning switched");
@@ -943,7 +950,7 @@ impl Engine {
             version: self.version.to_owned(),
             // Set by build.rs; absent in a build without git.
             commit: option_env!("COSMO_BUILD_COMMIT").map(str::to_owned),
-            last_ai_failure: self.last_ai_failure.lock().unwrap().clone(),
+            last_ai_failure: self.recovery.lock().unwrap().last_failure.clone(),
             pending_holds: self
                 .gate
                 .pending()
@@ -960,7 +967,7 @@ impl Engine {
     /// The last reasoning turn's token use and the server's rate limit
     /// (invariant #7), so they're visible without watching events.
     fn usage_check(&self) -> DoctorCheck {
-        if let Some(reason) = self.last_ai_failure.lock().unwrap().clone() {
+        if let Some(reason) = self.recovery.lock().unwrap().last_failure.clone() {
             return DoctorCheck {
                 name: "token use".into(),
                 ok: false,
@@ -1241,13 +1248,7 @@ impl Engine {
         provider: &str,
         error: &cosmo_reason::ReasonError,
     ) -> TurnResult {
-        let (sentence, step) = crate::ai_failure::explain(
-            provider,
-            error,
-            self.previous_provider.lock().unwrap().as_deref(),
-        );
-        let reason = format!("{sentence} {step}");
-        *self.last_ai_failure.lock().unwrap() = Some(reason.clone());
+        let (sentence, reason) = self.recovery.lock().unwrap().failure(provider, error);
         self.set_state(State::Idle);
         let _ = self.events.send(Event::AiFailure {
             reason: reason.clone(),
@@ -1376,7 +1377,7 @@ impl Engine {
         let usage = reasoner.last_usage().clone();
         let provider = reasoner.endpoint().provider.name;
         if outcome.is_ok() {
-            *self.last_ai_failure.lock().unwrap() = None;
+            self.recovery.lock().unwrap().success(provider);
         }
         if usage.requests > 0 {
             *self.last_usage.lock().unwrap() = Some(usage.clone());
@@ -1571,7 +1572,14 @@ mod tests {
         use cosmo_reason::{Failure, ReasonError};
         let mut engine =
             Engine::new(Default::default(), tokio::sync::broadcast::channel(8).0).await;
-        *engine.previous_provider.lock().unwrap() = Some("openrouter".into());
+        engine
+            .recovery
+            .lock()
+            .unwrap()
+            .leaving(&cosmo_config::Config {
+                provider: "openrouter".into(),
+                ..Default::default()
+            });
         let (speech, sink, _, _) = crate::speech::tests::setup();
         engine.speech = Some(speech);
         let error = ReasonError::Provider(Failure::RejectedKey);
@@ -1588,6 +1596,46 @@ mod tests {
             crate::speech::tests::played(&sink, 1).await,
             [sentence.len()]
         );
+    }
+
+    #[tokio::test]
+    async fn two_failed_providers_still_offer_the_original_model() {
+        use super::{Engine, Response, TurnResult, UtteranceSource};
+        use cosmo_reason::{Failure, ReasonError};
+        let cfg = cosmo_config::Config {
+            provider: "openrouter".into(),
+            model: "example/sky_blue-2.3:fast".into(),
+            api_base: "https://private.invalid".into(),
+            ..Default::default()
+        };
+        let engine = Engine::new(cfg, tokio::sync::broadcast::channel(8).0).await;
+        let dir = std::env::temp_dir().join(format!("cosmo-switch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.ron");
+        for (provider, failure) in [
+            ("anthropic", Failure::RejectedKey),
+            ("ollama", Failure::Unreachable),
+        ] {
+            assert!(matches!(
+                engine.set_reasoning_at(&path, provider, "").await,
+                Response::ReasoningSet { .. }
+            ));
+            let TurnResult::Failed { reason } = engine.ai_failure(
+                UtteranceSource::Typed,
+                provider,
+                &ReasonError::Provider(failure),
+            ) else {
+                panic!()
+            };
+            assert!(
+                reason.contains("cosmo use openrouter --model example/sky_blue-2.3:fast"),
+                "{reason}"
+            );
+            assert!(reason.contains("custom endpoint") && !reason.contains("private.invalid"));
+            assert!(!reason.contains("cosmo use anthropic"));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn assistant_with_call(id: &str) -> serde_json::Value {

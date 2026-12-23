@@ -341,6 +341,7 @@ fn a_client_from_before_commit_reads_a_new_status() {
         paused: false,
         version: "0.1.0".into(),
         commit: Some("0123456789abcdef0123456789abcdef01234567-dirty".into()),
+        last_ai_failure: Some("Check the connection.".into()),
         pending_holds: vec![hold()],
     }))
     .unwrap();
