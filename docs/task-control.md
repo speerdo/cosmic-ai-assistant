@@ -83,6 +83,10 @@ assistant message, which every provider accepts.
 A turn saves only what it added, so what a confirmed action records while the
 turn runs is kept.
 
+A task that is cut is not an AI failure: nothing is reported, and the provider
+is still offered as the one to switch back to. The history is saved and the
+result recorded before the next turn or a provider switch can start.
+
 ## What the daemon shows
 
 When speech or a recording ends while a task is still in hand, the state goes
