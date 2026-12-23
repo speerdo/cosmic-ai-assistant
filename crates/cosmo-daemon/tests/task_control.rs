@@ -36,6 +36,8 @@ enum Step {
     Stream(Vec<String>),
     /// Start the response and then go quiet.
     Hang,
+    /// Reject the key.
+    Reject,
 }
 
 #[derive(Default)]
@@ -89,6 +91,17 @@ async fn fake_api(steps: Vec<Step>) -> (String, Arc<Api>) {
                 .lock()
                 .unwrap()
                 .push(serde_json::from_slice(&body).unwrap());
+            if matches!(step, Step::Reject) {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                          content-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                seen.asked.notify_one();
+                continue;
+            }
             let _ = sock
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -104,6 +117,7 @@ async fn fake_api(steps: Vec<Step>) -> (String, Arc<Api>) {
                     let _ = sock.shutdown().await;
                 }
                 Step::Hang => hung.push(sock),
+                Step::Reject => unreachable!("answered above"),
             }
             seen.asked.notify_one();
         }
@@ -304,7 +318,7 @@ fn voices() -> Registry {
 
 // --- the rig ---
 
-/// `COSMO_API_BASE` and `OPENAI_API_KEY` are process-wide: tests take turns.
+/// The provider settings in the environment are process-wide: tests take turns.
 async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOCK.lock().await
@@ -325,11 +339,18 @@ impl Rig {
 
     async fn with(steps: Vec<Step>, cfg: Config, sink: Option<Arc<Sink>>) -> Self {
         let (base, api) = fake_api(steps).await;
+        // A provider switch writes the config file: not the real one.
+        let config =
+            std::env::temp_dir().join(format!("cosmo-task-control-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(config.join("cosmo")).unwrap();
         // SAFETY: tests serialize on `exclusive()`; nothing else reads these.
         #[allow(unsafe_code)] // env writes are unsafe in Rust 2024; see SAFETY
         unsafe {
             std::env::set_var("COSMO_API_BASE", base);
             std::env::set_var("OPENAI_API_KEY", "sk-test");
+            std::env::set_var("COSMO_API_KEY", "sk-test");
+            std::env::set_var("XDG_CONFIG_HOME", config);
         }
         let (tx, events) = broadcast::channel::<Event>(256);
         let mut engine = Engine::new(cfg, tx).await;
@@ -385,6 +406,27 @@ impl Rig {
             Response::Status(s) => s.state,
             other => panic!("{other:?}"),
         }
+    }
+
+    async fn last_ai_failure(&self) -> Option<String> {
+        match self.engine.handle(Command::Status).await {
+            Response::Status(s) => s.last_ai_failure,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn switch_provider(&self) {
+        let response = self
+            .engine
+            .handle(Command::ReasoningSet {
+                provider: "openrouter".into(),
+                model: String::new(),
+            })
+            .await;
+        assert!(
+            matches!(response, Response::ReasoningSet { .. }),
+            "{response:?}"
+        );
     }
 
     /// Play out the speech until the daemon no longer shows `Speaking`.
@@ -855,6 +897,125 @@ async fn a_confirmed_action_is_remembered_by_a_turn_that_overlaps_it() {
         let during = rig.api.messages(1);
         assert!(content(&during[2]).contains("running now"), "{during:#?}");
     }
+}
+
+// --- AI failures ---
+
+fn ai_failures(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::AiFailure { .. }))
+        .count()
+}
+
+/// The provider isn't blamed for a task the user or the clock cut off: nothing
+/// is reported, and it is still the one to switch back to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_task_is_not_an_ai_failure() {
+    let _turn = exclusive().await;
+    for cut in ["stop", "new instruction", "deadline"] {
+        let cfg = Config {
+            task_deadline_secs: if cut == "deadline" { 1 } else { 180 },
+            ..Config::default()
+        };
+        let mut steps = vec![Step::Hang];
+        if cut == "new instruction" {
+            steps.push(says("Right."));
+        }
+        steps.push(Step::Reject);
+        let mut rig = Rig::with(steps, cfg, None).await;
+        let task = rig.say("plan my week");
+        within(rig.api.asked.notified()).await;
+        match cut {
+            "stop" => {
+                rig.stop().await;
+            }
+            "new instruction" => {
+                rig.turn("actually plan my month").await;
+            }
+            _ => {}
+        }
+        finished(task).await;
+        assert_eq!(ai_failures(&rig.events()), 0, "{cut}");
+        assert_eq!(rig.last_ai_failure().await, None, "{cut}");
+
+        rig.switch_provider().await;
+        let TurnResult::Failed { reason } = rig.turn("hello there").await else {
+            panic!("{cut}")
+        };
+        assert!(reason.contains("cosmo use openai"), "{cut}: {reason}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_error_is_still_an_ai_failure() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![Step::Reject, Step::Reject]).await;
+    let TurnResult::Failed { reason } = rig.turn("plan my week").await else {
+        panic!()
+    };
+    assert!(reason.contains("rejected the API key"), "{reason}");
+    assert_eq!(ai_failures(&rig.events()), 1);
+    assert_eq!(rig.last_ai_failure().await, Some(reason));
+    assert_eq!(rig.state().await, State::Idle);
+
+    rig.switch_provider().await;
+    let TurnResult::Failed { reason } = rig.turn("hello there").await else {
+        panic!()
+    };
+    assert!(!reason.contains("cosmo use openai"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_request_beside_a_running_action_does_not_show_idle() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![calls(&[reboot()]), Step::Reject]).await;
+    rig.turn("reboot the machine").await;
+    let token = rig.engine.gate().pending()[0].token.clone();
+    rig.tools.hold_terminal.store(true, Ordering::SeqCst);
+    let engine = Arc::clone(&rig.engine);
+    let confirm = tokio::spawn(async move { engine.handle(Command::Confirm { token }).await });
+    rig.tool_started().await;
+
+    let result = rig.turn("plan my week").await;
+    assert!(matches!(result, TurnResult::Failed { .. }), "{result:?}");
+    assert_eq!(rig.state().await, State::Acting);
+    rig.tools.release_terminal.notify_one();
+    within(confirm).await.unwrap();
+    assert_eq!(rig.state().await, State::Idle);
+}
+
+/// The switch waits for the turn to save its history, then clears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_switch_is_not_undone_by_the_turn_it_waited_for() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![
+        calls(&[("gated", json!({}))]),
+        says("All done."),
+        says("Hello."),
+    ])
+    .await;
+    let task = rig.say("do the long thing");
+    rig.tool_started().await;
+    let engine = Arc::clone(&rig.engine);
+    let switch = tokio::spawn(async move {
+        engine
+            .handle(Command::ReasoningSet {
+                provider: "openrouter".into(),
+                model: String::new(),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!switch.is_finished(), "a turn is in hand");
+
+    rig.tools.release.notify_one();
+    finished(task).await;
+    within(switch).await.unwrap();
+    rig.turn("hello there").await;
+    let sent = rig.api.messages(2);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(content(&sent[0]), "hello there");
 }
 
 // --- what the daemon shows ---
