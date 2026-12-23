@@ -35,6 +35,16 @@ fn hold() -> PendingHold {
 #[test]
 fn every_response_variant_round_trips() {
     for response in [
+        Response::Stopped {
+            task: true,
+            holds: 2,
+        },
+        Response::Said {
+            result: TurnResult::Stopped {
+                task: false,
+                holds: 0,
+            },
+        },
         Response::Status(StatusInfo {
             state: State::Waiting,
             paused: false,
@@ -166,6 +176,7 @@ fn every_command_round_trips() {
         Command::Cancel {
             token: "38e1b3fb".into(),
         },
+        Command::Stop,
         Command::Toggle,
         Command::Listen,
         Command::VoiceList { provider: None },

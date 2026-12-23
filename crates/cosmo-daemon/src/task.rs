@@ -81,12 +81,19 @@ impl Tasks {
         }
     }
 
-    /// Count a task as in hand, showing `state`, until the guard drops.
-    pub fn begin(&self, state: State, replaceable: bool) -> Working<'_> {
+    /// Count `task` as in hand, showing `state`, until the guard drops.
+    pub fn begin(&self, task: &Task, state: State, replaceable: bool) -> Working<'_> {
+        // A cut made before this point must count here too.
+        let _commit = self.commit();
+        let cut = match task.superseded() {
+            Some(Interruption::Stopped) => true,
+            Some(_) => replaceable,
+            None => false,
+        };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.working.lock().unwrap().push(InHand {
             id,
-            state: Some(state),
+            state: (!cut).then_some(state),
             replaceable,
         });
         Working { tasks: self, id }
@@ -131,6 +138,11 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    /// Whether its deadline has passed.
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     pub fn stopped(&self) -> bool {
         self.stopped.has_changed().unwrap_or(false)
     }
@@ -191,7 +203,7 @@ impl<'a> Guarded<'a> {
     /// Mark a call as started, unless the task has been cut.
     fn start(&self) -> bool {
         let _commit = self.tasks.commit();
-        let cut = self.task.superseded().is_some() || Instant::now() >= self.task.deadline;
+        let cut = self.task.superseded().is_some() || self.task.expired();
         if !cut {
             self.running.store(true, Ordering::SeqCst);
         }

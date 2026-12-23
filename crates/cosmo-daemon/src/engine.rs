@@ -455,7 +455,7 @@ impl Engine {
             tracing::error!(tool, "reflex: gate did not allow a reflex verb; escalating");
             return None;
         }
-        let working = self.tasks.begin(State::Acting, false);
+        let working = self.tasks.begin(task, State::Acting, false);
         let call_id = format!(
             "reflex-{}",
             self.reflex_calls.fetch_add(1, Ordering::Relaxed) + 1
@@ -481,16 +481,19 @@ impl Engine {
             .await;
         let latency_ms = started.elapsed().as_millis() as u64;
         let _commit = self.tasks.commit();
-        let _ = self.events.send(Event::ToolFinished {
-            call_id,
-            tool: tool.to_owned(),
-            ok: matches!(outcome, Ok(Ok(_))),
-            latency_ms,
-            summary: match &outcome {
-                Ok(Ok(s) | Err(s)) => s.clone(),
-                Err(_) => "cut off: outcome unknown".into(),
-            },
-        });
+        // Nothing follows a Stop: clients take the action down on `Idle`.
+        if !task.stopped() {
+            let _ = self.events.send(Event::ToolFinished {
+                call_id,
+                tool: tool.to_owned(),
+                ok: matches!(outcome, Ok(Ok(_))),
+                latency_ms,
+                summary: match &outcome {
+                    Ok(Ok(s) | Err(s)) => s.clone(),
+                    Err(_) => "cut off: outcome unknown".into(),
+                },
+            });
+        }
         let action = intent.describe();
         // Over: what shows from here is whatever else is in hand.
         drop(working);
@@ -520,6 +523,8 @@ impl Engine {
                 }
                 Some(TurnResult::Reflexed { action, summary })
             }
+            // Stopped as it failed: it goes no further.
+            Ok(Err(_)) if task.stopped() => Some(failed(STOPPED)),
             Ok(Err(why)) => {
                 tracing::info!(%action, %why, "reflex action failed; escalating");
                 None
@@ -838,7 +843,8 @@ impl Engine {
     /// held actions.
     pub fn stop(&self) -> (bool, u32) {
         let _commit = self.tasks.commit();
-        let task = self.tasks.working() > 0 || self.state.speaking();
+        // A task already cut may still be letting go: it isn't one to stop.
+        let task = self.tasks.state().is_some() || self.state.speaking();
         self.tasks.cut(true);
         self.interrupt_speech();
         let holds = self.drop_holds("stopped");
@@ -880,13 +886,18 @@ impl Engine {
     }
 
     /// A new instruction: cancel the task in hand and the held actions it
-    /// replaces, cut speech, and return the new task.
-    fn new_task(&self) -> Task {
+    /// replaces, cut speech, and return the new task. `after` is the harmless
+    /// command it grew out of: if that was stopped, nothing is cancelled and
+    /// there is no new task.
+    fn new_task(&self, after: Option<&Task>) -> Option<Task> {
         let _commit = self.tasks.commit();
+        if after.is_some_and(Task::stopped) {
+            return None;
+        }
         self.tasks.cut(false);
         self.interrupt_speech();
         self.drop_holds("replaced by a new instruction");
-        self.tasks.watch(self.deadline())
+        Some(self.tasks.watch(self.deadline()))
     }
 
     /// How a cut task ends. Only one that ran out of time says anything: what
@@ -1602,10 +1613,9 @@ impl Engine {
             // It failed, so the model gets it, as a new instruction.
             aside = Some(task);
         }
-        let task = self.new_task();
-        if aside.is_some_and(|a| a.stopped()) {
+        let Some(task) = self.new_task(aside.as_ref()) else {
             return failed(STOPPED);
-        }
+        };
         if let Some(intent) = intent.filter(|i| !i.is_harmless())
             && let Some(result) = self.run_reflex(&intent, &task, true).await
         {
@@ -1618,7 +1628,7 @@ impl Engine {
             self.settle_state();
             return self.local_failure(source, "agent not connected — check `cosmo doctor`");
         };
-        let working = self.tasks.begin(State::Thinking, true);
+        let working = self.tasks.begin(&task, State::Thinking, true);
 
         // Key resolution is lazy (first reasoning turn) — a locked keyring
         // at boot must not have killed the daemon (plan §1.4). A failure
@@ -1633,7 +1643,8 @@ impl Engine {
                 Err(e) => {
                     let _commit = self.tasks.commit();
                     drop(working);
-                    if let Some(why) = task.superseded() {
+                    let late = task.expired().then_some(Interruption::TooLong);
+                    if let Some(why) = task.superseded().or(late) {
                         return self.cut_off(&task, why, &[], &[]);
                     }
                     return self.ai_failure(source, &provider, &e);
@@ -1775,7 +1786,8 @@ impl Engine {
             hist.drain(0..tail_from);
         }
         drop(slot);
-        if let Some(usage) = usage {
+        // Counted above either way; a stopped task sends nothing more.
+        if let Some(usage) = usage.filter(|_| !task.stopped()) {
             let _ = self.events.send(Event::Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
@@ -1912,7 +1924,7 @@ impl Engine {
     /// Run a confirmed call. Stop and the deadline cut it off; a new
     /// instruction doesn't. Returns what to tell the user about it.
     async fn run_confirmed(&self, parked: &ParkedCall, task: &Task) -> String {
-        let working = self.tasks.begin(State::Acting, false);
+        let working = self.tasks.begin(task, State::Acting, false);
         self.settle_hold(&parked.token, &history::confirmed_running(&parked.token));
         {
             let _commit = self.tasks.commit();
@@ -2004,7 +2016,7 @@ impl crate::ears::Host for Engine {
     }
 
     fn can_stop(&self) -> bool {
-        self.tasks.working() > 0 || !self.gate.pending().is_empty() || self.state.speaking()
+        self.tasks.state().is_some() || !self.gate.pending().is_empty() || self.state.speaking()
     }
 
     fn paused(&self) -> bool {
