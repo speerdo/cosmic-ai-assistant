@@ -153,6 +153,9 @@ struct Tools {
     stuck: Mutex<Vec<&'static str>>,
     /// Lets a `gated` call return.
     release: Notify,
+    /// Makes `run_in_terminal` wait for `release_terminal`.
+    hold_terminal: AtomicBool,
+    release_terminal: Notify,
     started: Notify,
     /// Set when a stuck call is dropped.
     dropped: Arc<AtomicBool>,
@@ -199,6 +202,9 @@ impl ToolHost for Tools {
             if name == "gated" {
                 self.release.notified().await;
             }
+            if name == "run_in_terminal" && self.hold_terminal.load(Ordering::SeqCst) {
+                self.release_terminal.notified().await;
+            }
             format!("{name} finished")
         })
     }
@@ -236,13 +242,20 @@ impl Actuator for Desktop {
     }
 }
 
-/// Clips never drain on their own: only `stop` ends them.
+/// Clips never drain on their own: only `stop` or `drain` ends them.
 #[derive(Default)]
 struct Sink {
     played: AtomicUsize,
     stops: AtomicUsize,
     playing: Notify,
     stop: Arc<Notify>,
+}
+
+impl Sink {
+    /// Play out what is queued.
+    fn drain(&self) {
+        self.stop.notify_waiters();
+    }
 }
 
 impl SpeechSink for Sink {
@@ -374,6 +387,31 @@ impl Rig {
         }
     }
 
+    /// Play out the speech until the daemon no longer shows `Speaking`.
+    async fn drained(&self, sink: &Sink) -> State {
+        within(async {
+            loop {
+                sink.drain();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let state = self.state().await;
+                if state != State::Speaking {
+                    return state;
+                }
+            }
+        })
+        .await
+    }
+
+    /// Wait for `clips` clips to have been queued.
+    async fn queued(&self, sink: &Sink, clips: usize) {
+        within(async {
+            while sink.played.load(Ordering::SeqCst) < clips {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
     fn events(&mut self) -> Vec<Event> {
         std::iter::from_fn(|| self.events.try_recv().ok()).collect()
     }
@@ -391,18 +429,20 @@ fn failed_with(result: &TurnResult, reason: &str) -> bool {
     matches!(result, TurnResult::Failed { reason: r } if r == reason)
 }
 
-/// Every tool call in `messages` has exactly one result.
+/// Every tool call is answered by the results that directly follow it. (The
+/// fake reuses call ids between rounds, as some providers do.)
 fn assert_answered(messages: &[Value]) {
-    for call in messages
-        .iter()
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-    {
-        let n = messages
+    for (at, m) in messages.iter().enumerate() {
+        let Some(calls) = m["tool_calls"].as_array() else {
+            continue;
+        };
+        let answers: Vec<&Value> = messages[at + 1..]
             .iter()
-            .filter(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"])
-            .count();
-        assert_eq!(n, 1, "{call} in {messages:#?}");
+            .take_while(|m| m["role"] == "tool")
+            .map(|m| &m["tool_call_id"])
+            .collect();
+        let asked: Vec<&Value> = calls.iter().map(|c| &c["id"]).collect();
+        assert_eq!(answers, asked, "{messages:#?}");
     }
 }
 
@@ -767,6 +807,124 @@ async fn a_harmless_command_that_fails_goes_to_the_model_as_an_instruction() {
         "{second:?}"
     );
     assert!(failed_with(&finished(first).await, "interrupted"));
+}
+
+/// A turn that overlaps a confirmed action works from a copy of the history.
+/// Saving it must not undo what the action recorded meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_action_is_remembered_by_a_turn_that_overlaps_it() {
+    let _turn = exclusive().await;
+    for action_ends_first in [true, false] {
+        let rig = Rig::new(vec![
+            calls(&[reboot()]),
+            calls(&[("gated", json!({}))]),
+            says("Right."),
+            says("Yes."),
+        ])
+        .await;
+        rig.turn("reboot the machine").await;
+        let token = rig.engine.gate().pending()[0].token.clone();
+        rig.tools.hold_terminal.store(true, Ordering::SeqCst);
+        let engine = Arc::clone(&rig.engine);
+        let confirm = tokio::spawn(async move { engine.handle(Command::Confirm { token }).await });
+        rig.tool_started().await;
+        let second = rig.say("do the long thing");
+        rig.tool_started().await;
+
+        if action_ends_first {
+            rig.tools.release_terminal.notify_one();
+            within(confirm).await.unwrap();
+            assert_eq!(rig.state().await, State::Thinking, "the turn goes on");
+            rig.tools.release.notify_one();
+            finished(second).await;
+        } else {
+            rig.tools.release.notify_one();
+            finished(second).await;
+            rig.tools.release_terminal.notify_one();
+            within(confirm).await.unwrap();
+        }
+
+        rig.turn("did it restart").await;
+        let after = rig.api.messages(3);
+        assert_answered(&after);
+        assert!(
+            content(&after[2]).starts_with("CONFIRMED by the user and run"),
+            "action_ends_first={action_ends_first}: {after:#?}"
+        );
+        // While it ran, the model wasn't told it had not.
+        let during = rig.api.messages(1);
+        assert!(content(&during[2]).contains("running now"), "{during:#?}");
+    }
+}
+
+// --- what the daemon shows ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spoken_aside_gives_way_to_what_is_still_in_hand() {
+    let _turn = exclusive().await;
+    let sink = Arc::new(Sink::default());
+    let cfg = Config {
+        voice_provider: "fake".into(),
+        ..Config::default()
+    };
+    // Words, then a call: the reply is being spoken while the tool runs.
+    let preamble = Step::Stream(vec![
+        chunk(json!({"content": "Let me check that. One moment. "}), None),
+        chunk(
+            json!({"tool_calls": [{"index": 0, "id": "c0", "type": "function",
+                "function": {"name": "gated", "arguments": "{}"}}]}),
+            None,
+        ),
+        chunk(json!({}), Some("tool_calls")),
+    ]);
+    let rig = Rig::with(
+        vec![preamble, says("All done."), calls(&[reboot()])],
+        cfg,
+        Some(Arc::clone(&sink)),
+    )
+    .await;
+    let task = rig.say("do the long thing");
+    rig.tool_started().await;
+    rig.queued(&sink, 1).await;
+
+    rig.turn("what time is it").await;
+    rig.queued(&sink, 2).await;
+    assert_eq!(rig.drained(&sink).await, State::Thinking);
+
+    // The aside silenced the reply, so the task itself leaves `Thinking`.
+    rig.tools.release.notify_one();
+    finished(task).await;
+    assert_eq!(rig.state().await, State::Idle);
+
+    // With only a held action, it goes back to waiting on it.
+    rig.turn("reboot the machine").await;
+    assert_eq!(rig.state().await, State::Waiting);
+    let played = sink.played.load(Ordering::SeqCst);
+    rig.turn("what time is it").await;
+    rig.queued(&sink, played + 1).await;
+    assert_eq!(rig.drained(&sink).await, State::Waiting);
+}
+
+/// The ears say `Idle` when a recording ends; a task may still be running.
+#[cfg(feature = "ears")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_over_a_running_task_goes_back_to_it() {
+    use cosmo_daemon::ears::Host;
+
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![calls(&[("gated", json!({}))]), says("All done.")]).await;
+    let task = rig.say("do the long thing");
+    rig.tool_started().await;
+
+    Host::set_state(rig.engine.as_ref(), State::Listening);
+    Host::set_state(rig.engine.as_ref(), State::Idle);
+    assert_eq!(rig.state().await, State::Thinking);
+    rig.turn("pause").await;
+    assert_eq!(rig.state().await, State::Thinking);
+
+    rig.tools.release.notify_one();
+    finished(task).await;
+    assert_eq!(rig.state().await, State::Idle);
 }
 
 // --- the deadline ---

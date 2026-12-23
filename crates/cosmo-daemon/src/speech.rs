@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -92,6 +92,8 @@ pub struct StateCell {
     writes: AtomicU64,
     /// The write that began the latest flash.
     flashed: AtomicU64,
+    /// See [`StateCell::resting`].
+    resting: OnceLock<Box<dyn Fn() -> State + Send + Sync>>,
 }
 
 impl StateCell {
@@ -101,7 +103,19 @@ impl StateCell {
             events,
             writes: AtomicU64::new(0),
             flashed: AtomicU64::new(0),
+            resting: OnceLock::new(),
         }
+    }
+
+    /// Say what the daemon shows when nothing is being said or heard.
+    pub fn set_resting(&self, resting: impl Fn() -> State + Send + Sync + 'static) {
+        let _ = self.resting.set(Box::new(resting));
+    }
+
+    /// What to go back to once something on top of it ends: the state of a
+    /// task still in hand, `Waiting` on a held action, else `Idle`.
+    pub fn resting(&self) -> State {
+        self.resting.get().map_or(State::Idle, |f| f())
     }
 
     pub fn get(&self) -> State {
@@ -132,7 +146,7 @@ impl StateCell {
             && self.writes.load(Ordering::SeqCst) != self.flashed.load(Ordering::SeqCst)
     }
 
-    /// Show `state` for `hold`, then `Idle`, unless the state is set again
+    /// Show `state` for `hold`, then go back to resting, unless the state is set again
     /// meanwhile.
     pub fn flash(self: &Arc<Self>, state: State, hold: Duration) {
         let write = {
@@ -146,21 +160,21 @@ impl StateCell {
             tokio::time::sleep(hold).await;
             let mut guard = this.state.lock().unwrap();
             if this.writes.load(Ordering::SeqCst) == write {
-                this.write(&mut guard, State::Idle);
+                let resting = this.resting();
+                this.write(&mut guard, resting);
             }
         });
     }
 
-    /// Set `state` only if `generation` still equals `expected`. The check
-    /// and the write happen under the state lock, which
+    /// Go back to resting, only if `generation` still equals `expected`. The
+    /// check and the write happen under the state lock, which
     /// [`Speech::interrupt`] also takes.
-    fn set_if_current(&self, generation: &AtomicU64, expected: u64, state: State) -> bool {
+    fn rest_if_current(&self, generation: &AtomicU64, expected: u64) {
         let mut guard = self.state.lock().unwrap();
-        if generation.load(Ordering::SeqCst) != expected {
-            return false;
+        if generation.load(Ordering::SeqCst) == expected {
+            let resting = self.resting();
+            self.write(&mut guard, resting);
         }
-        self.write(&mut guard, state);
-        true
     }
 
     /// Queue audio with `queue`, moving to `state` first, only if
@@ -312,8 +326,7 @@ impl Speech {
                 tracing::warn!(error = %err, "reply not spoken");
             }
             *this.last_error.lock().unwrap() = result.err();
-            this.state
-                .set_if_current(&this.generation, generation, State::Idle);
+            this.state.rest_if_current(&this.generation, generation);
         });
     }
 
@@ -420,8 +433,7 @@ impl Speech {
                 tracing::warn!(error = %err, "streamed reply not fully spoken");
             }
             *this.last_error.lock().unwrap() = result.err();
-            this.state
-                .set_if_current(&this.generation, generation, State::Idle);
+            this.state.rest_if_current(&this.generation, generation);
         });
         stream
     }
@@ -707,8 +719,7 @@ impl Speech {
             return Ok(key);
         };
         let played = playing.await;
-        self.state
-            .set_if_current(&self.generation, generation, State::Idle);
+        self.state.rest_if_current(&self.generation, generation);
         played.map_err(|e| e.to_string())?;
         Ok(key)
     }
@@ -825,6 +836,11 @@ impl SpeechStream {
         if let Some(tx) = &self.tx {
             let _ = tx.send(text.to_owned());
         }
+    }
+
+    /// Something else took over, so this stream no longer sets the state.
+    pub fn superseded(&self) -> bool {
+        self.speech.generation.load(Ordering::SeqCst) != self.generation
     }
 
     /// It was interrupted before any of it was queued, so none will be.

@@ -3,10 +3,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use cosmo_ipc::State;
 use cosmo_reason::history::Interruption;
 use cosmo_reason::tools::ToolHost;
 use serde_json::Value;
@@ -21,8 +22,17 @@ pub(crate) struct Tasks {
     stopped: watch::Sender<u64>,
     /// See [`Tasks::commit`].
     commit: Mutex<()>,
-    /// Tasks in hand.
-    working: AtomicUsize,
+    /// Tasks in hand, oldest first.
+    working: Mutex<Vec<InHand>>,
+    next: AtomicU64,
+}
+
+struct InHand {
+    id: u64,
+    /// What the daemon shows while it works; `None` once it has been cut.
+    state: Option<State>,
+    /// A new instruction cuts it, not only a Stop.
+    replaceable: bool,
 }
 
 impl Tasks {
@@ -31,7 +41,8 @@ impl Tasks {
             replaced: watch::channel(0).0,
             stopped: watch::channel(0).0,
             commit: Mutex::new(()),
-            working: AtomicUsize::new(0),
+            working: Mutex::new(Vec::new()),
+            next: AtomicU64::new(0),
         }
     }
 
@@ -50,6 +61,12 @@ impl Tasks {
             self.stopped.send_modify(|n| *n += 1);
         }
         self.replaced.send_modify(|n| *n += 1);
+        // A cut task may take a moment to let go; it no longer shows.
+        for task in self.working.lock().unwrap().iter_mut() {
+            if stop || task.replaceable {
+                task.state = None;
+            }
+        }
     }
 
     /// A task that sees every cut made from now on, with `limit` to finish.
@@ -64,23 +81,45 @@ impl Tasks {
         }
     }
 
-    /// Count a task as in hand until the guard drops.
-    pub fn begin(&self) -> Working<'_> {
-        self.working.fetch_add(1, Ordering::SeqCst);
-        Working(&self.working)
+    /// Count a task as in hand, showing `state`, until the guard drops.
+    pub fn begin(&self, state: State, replaceable: bool) -> Working<'_> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.working.lock().unwrap().push(InHand {
+            id,
+            state: Some(state),
+            replaceable,
+        });
+        Working { tasks: self, id }
     }
 
     pub fn working(&self) -> usize {
-        self.working.load(Ordering::SeqCst)
+        self.working.lock().unwrap().len()
+    }
+
+    /// What the newest task still going shows.
+    pub fn state(&self) -> Option<State> {
+        self.working
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|t| t.state)
     }
 }
 
 /// One task in hand (see [`Tasks::begin`]).
-pub(crate) struct Working<'a>(&'a AtomicUsize);
+pub(crate) struct Working<'a> {
+    tasks: &'a Tasks,
+    id: u64,
+}
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.tasks
+            .working
+            .lock()
+            .unwrap()
+            .retain(|t| t.id != self.id);
     }
 }
 

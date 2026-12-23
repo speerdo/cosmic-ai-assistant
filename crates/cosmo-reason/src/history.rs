@@ -41,14 +41,24 @@ pub(crate) fn held(token: &str) -> String {
     format!("HELD: parked for local confirmation (token {token}). It has not run.")
 }
 
-/// Rewrite the "HELD" result for `token` once the hold is settled, so a later
-/// turn isn't told it is still waiting. False if the history doesn't have it.
+/// What a held call's result reads once the user has confirmed it and until
+/// it ends, so a turn taken meanwhile doesn't run it again.
+pub fn confirmed_running(token: &str) -> String {
+    format!(
+        "CONFIRMED by the user and running now (token {token}). Its outcome isn't known yet: \
+         don't run it again."
+    )
+}
+
+/// Rewrite the result of the held call `token` ("HELD", or confirmed and
+/// running) once that changes, so a later turn isn't told something stale.
+/// False if the history doesn't have it.
 pub fn settle_held(history: &mut [Value], token: &str, result: &str) -> bool {
-    let waiting = held(token);
-    let entry = history
-        .iter_mut()
-        .rev()
-        .find(|m| m["role"] == "tool" && m["content"] == waiting.as_str());
+    let (waiting, running) = (held(token), confirmed_running(token));
+    let entry = history.iter_mut().rev().find(|m| {
+        m["role"] == "tool"
+            && (m["content"] == waiting.as_str() || m["content"] == running.as_str())
+    });
     match entry {
         Some(m) => {
             m["content"] = json!(result);
@@ -66,30 +76,28 @@ pub fn answer_calls(history: &mut Vec<Value>, running: bool) {
     }) else {
         return;
     };
-    let answered: Vec<Value> = history[at + 1..]
-        .iter()
-        .filter(|m| m["role"] == "tool")
-        .map(|m| m["tool_call_id"].clone())
-        .collect();
+    // Results are recorded in call order, straight after the assistant
+    // message. Count them rather than match ids, which a provider may repeat
+    // or leave empty.
+    let answered = results_of(history, at).count();
     let missing: Vec<String> = history[at]["tool_calls"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|call| !answered.contains(&call["id"]))
+        .skip(answered)
         .map(|call| call["id"].as_str().unwrap_or("").to_owned())
         .collect();
-    // Results go straight after the ones already there, before anything else.
-    let end = at
-        + 1
-        + history[at + 1..]
-            .iter()
-            .take_while(|m| m["role"] == "tool")
-            .count();
+    let end = at + 1 + answered;
     let results = missing
         .iter()
         .enumerate()
         .map(|(i, id)| tool_result(id, if i == 0 && running { UNKNOWN } else { NOT_RUN }));
     history.splice(end..end, results);
+}
+
+/// The tool results that directly follow the message at `at`.
+fn results_of(history: &[Value], at: usize) -> impl Iterator<Item = &Value> {
+    history[at + 1..].iter().take_while(|m| m["role"] == "tool")
 }
 
 /// Close a task that was cut off. `before` is the history's length before the
@@ -116,29 +124,32 @@ pub fn progress(history: &[Value], before: usize) -> (Vec<String>, Vec<String>) 
     let task = history.get(before..).unwrap_or_default();
     let mut done = Vec::new();
     let mut not_done = Vec::new();
-    for call in task
-        .iter()
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-    {
-        let name = call["function"]["name"].as_str().unwrap_or("a tool");
-        let result = task
+    for (at, message) in task.iter().enumerate() {
+        let Some(calls) = message["tool_calls"].as_array() else {
+            continue;
+        };
+        // Each response's calls against its own results, by position: ids
+        // may repeat between rounds, or be empty.
+        let mut results = results_of(task, at);
+        for call in calls {
+            let name = call["function"]["name"].as_str().unwrap_or("a tool");
+            let result = results
+                .next()
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or(NOT_RUN);
+            let finished = ![
+                "INTERRUPTED",
+                "NOT RUN",
+                "DENIED",
+                "HELD",
+                "ERROR",
+                "tool error",
+            ]
             .iter()
-            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"])
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or(NOT_RUN);
-        let finished = ![
-            "INTERRUPTED",
-            "NOT RUN",
-            "DENIED",
-            "HELD",
-            "ERROR",
-            "tool error",
-        ]
-        .iter()
-        .any(|p| result.starts_with(p));
-        let list = if finished { &mut done } else { &mut not_done };
-        list.push(name.to_owned());
+            .any(|p| result.starts_with(p));
+            let list = if finished { &mut done } else { &mut not_done };
+            list.push(name.to_owned());
+        }
     }
     (done, not_done)
 }
@@ -193,6 +204,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_or_empty_ids_are_matched_by_position() {
+        for id in ["a", ""] {
+            let mut h = vec![
+                json!({"role": "user", "content": "go"}),
+                calls(&[id]),
+                tool_result(id, "done"),
+                calls(&[id, id, id]),
+                tool_result(id, "ERROR: no"),
+            ];
+            close_interrupted(&mut h, 0, "go", Interruption::Stopped, true);
+            let results: Vec<&str> = h[4..7]
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect();
+            assert_eq!(results, ["ERROR: no", UNKNOWN, NOT_RUN], "{h:?}");
+            let (done, not_done) = progress(&h, 0);
+            assert_eq!((done.len(), not_done.len()), (1, 3), "{h:?}");
+        }
+    }
+
+    #[test]
     fn nothing_started_means_nothing_unknown() {
         let mut h = vec![json!({"role": "user", "content": "go"}), calls(&["a"])];
         close_interrupted(&mut h, 0, "go", Interruption::Replaced, false);
@@ -212,6 +244,9 @@ mod tests {
     fn a_settled_hold_no_longer_reads_as_waiting() {
         let mut h = vec![calls(&["a"]), tool_result("a", &held("1234abcd"))];
         assert!(!settle_held(&mut h, "ffffffff", "x"), "another token");
+        let running = confirmed_running("1234abcd");
+        assert!(settle_held(&mut h, "1234abcd", &running));
+        assert_eq!(h[1]["content"], running.as_str());
         assert!(settle_held(&mut h, "1234abcd", "NOT RUN: cancelled."));
         assert_eq!(h[1]["content"], "NOT RUN: cancelled.");
     }
