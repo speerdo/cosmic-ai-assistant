@@ -49,6 +49,20 @@ TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
     },
     {
+        "name": "get_app_state",
+        "description": "Read an app",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "include_screenshot": {"type": "boolean"},
+                "max_width": {"type": "integer"},
+                "quality": {"type": "integer"},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    {
         "name": "hang",
         "description": "Never answers (timeout test)",
         "inputSchema": {"type": "object", "properties": {}},
@@ -101,6 +115,15 @@ RESULTS = {
 
 def result_text(name, arguments):
     """A tool's result. `{"broken": true}` asks for one in the wrong shape."""
+    if name == "get_app_state":
+        # Reports the arguments it got, and always sends an image.
+        return json.dumps(
+            {
+                "accessibility_tree": [{"role": "button", "name": "Save"}],
+                "screenshot": {"data_url": "data:image/png;base64,bWFkZS11cA=="},
+                "message": json.dumps(arguments),
+            }
+        )
     if name not in RESULTS:
         return f"fake-executed {name}"
     if arguments.get("broken"):
