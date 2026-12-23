@@ -166,7 +166,12 @@ impl cosmic::Application for Applet {
             }
             Message::Update(Update::Event(e)) => match e {
                 Event::State { state } => self.state = state,
-                Event::Held { .. } => self.holds += 1,
+                Event::AiFailure { reason } => self.reasoning_note = Some(reason),
+                Event::Reply { .. } => self.reasoning_note = None,
+                Event::Held { .. } => {
+                    self.reasoning_note = None;
+                    self.holds += 1;
+                }
                 Event::HoldResolved { .. } => self.holds = self.holds.saturating_sub(1),
                 Event::VoiceCacheProgress {
                     voice, done, total, ..
@@ -302,7 +307,9 @@ impl cosmic::Application for Applet {
                     Response::Reasoning(info) => self.reasoning = Some(info),
                     Response::ReasoningSet { provider, model } => {
                         let label = self.provider_label(&provider);
-                        self.reasoning_note = Some(format!("Now using {label} · {model}"));
+                        self.reasoning_note = Some(format!(
+                            "Selected {label} · {model}. Access unverified until the next AI request."
+                        ));
                         return Task::batch([
                             request(Command::Reasoning),
                             request(Command::Doctor),
@@ -554,13 +561,14 @@ impl Applet {
         let active = p.name == info.active;
         let count = p.models.len() + p.remote_models.len();
         let status = match (active, p.connect) {
-            (true, _) => format!("In use · {}", info.model),
+            (true, Connect::Local) => format!("In use · {}", info.model),
+            (true, _) => format!("In use · Key saved · {}", info.model),
             (false, Connect::Local) => format!(
                 "Running on this computer · {}",
                 plural(count, "model", "models")
             ),
-            (false, _) if count > 0 => format!("Connected · {}", plural(count, "model", "models")),
-            (false, _) => "Connected".into(),
+            (false, _) if count > 0 => format!("Key saved · {}", plural(count, "model", "models")),
+            (false, _) => "Key saved".into(),
         };
         let chevron = if open {
             "pan-down-symbolic"
@@ -960,6 +968,8 @@ fn updates() -> impl futures::Stream<Item = Message> {
                     Update::Event(e) => matches!(
                         e,
                         Event::State { .. }
+                            | Event::AiFailure { .. }
+                            | Event::Reply { .. }
                             | Event::Held { .. }
                             | Event::HoldResolved { .. }
                             | Event::VoiceCacheProgress { .. }

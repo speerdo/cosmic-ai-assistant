@@ -18,6 +18,8 @@
 //! - Log the server-reported rate limit every turn.
 
 pub mod anthropic;
+mod failure;
+pub use failure::Failure;
 pub mod login;
 pub mod provider;
 pub mod secret;
@@ -73,6 +75,8 @@ impl Default for Timeouts {
 /// Errors from the reasoning client.
 #[derive(Debug, thiserror::Error)]
 pub enum ReasonError {
+    #[error("provider failure: {0:?}")]
+    Provider(Failure),
     #[error("api request failed: {0}")]
     Http(String),
     #[error("bad api response: {0}")]
@@ -108,6 +112,7 @@ impl TurnUsage {
         self.prompt_tokens += n("prompt_tokens");
         self.completion_tokens += n("completion_tokens");
         self.total_tokens += n("total_tokens");
+        tracing::info!(usage = ?self, "tokens");
     }
 }
 
@@ -151,7 +156,7 @@ impl Reasoner {
             .user_agent(provider::user_agent())
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
-            .map_err(|e| ReasonError::Http(e.to_string()))?;
+            .map_err(|_| ReasonError::Http("request failed".into()))?;
         let session = format!(
             "cosmo-{}-{}",
             std::process::id(),
@@ -388,11 +393,7 @@ impl Reasoner {
                     let reply = message["content"].as_str().unwrap_or("").to_string();
                     return Ok(ToolOutcome::Reply(reply));
                 }
-                other => {
-                    return Err(ReasonError::BadResponse(format!(
-                        "finish_reason: {other:?}"
-                    )));
-                }
+                _ => return Err(ReasonError::BadResponse("unexpected finish reason".into())),
             }
         }
     }
@@ -453,12 +454,7 @@ impl Reasoner {
                     first_byte.as_secs_f32()
                 ))
             })?
-            .map_err(|e| {
-                let src = std::error::Error::source(&e)
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                ReasonError::Http(format!("{e} (source: {src})"))
-            })?;
+            .map_err(|_| ReasonError::Http("connection failed".into()))?;
 
         // Rate-limit headers, every turn (invariant #7). The Authorization
         // header never reaches a log — we log only these response headers.
@@ -482,8 +478,8 @@ impl Reasoner {
         let status = response.status();
         tracing::info!(
             status = %status,
-            remaining_requests = ?remaining_requests,
-            remaining_tokens = ?remaining_tokens,
+            remaining_requests = ?self.usage.remaining_requests,
+            remaining_tokens = ?self.usage.remaining_tokens,
             "model usage"
         );
         let streamed = response
@@ -493,15 +489,21 @@ impl Reasoner {
             .is_some_and(|v| v.starts_with("text/event-stream"));
 
         if !status.is_success() || !streamed {
-            let text = tokio::time::timeout(idle, response.text())
-                .await
-                .map_err(|_| stalled(idle))?
-                .map_err(|e| ReasonError::Http(e.to_string()))?;
+            let body = tokio::time::timeout(idle, response.json::<Value>()).await;
             if !status.is_success() {
-                return Err(ReasonError::Http(format!("{status}: {text}")));
+                // A missing or non-JSON body must not hide a known HTTP error.
+                let value = body.ok().and_then(Result::ok).unwrap_or_default();
+                return Err(ReasonError::Provider(Failure::classify(
+                    status.as_u16(),
+                    &value,
+                )));
             }
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|e| ReasonError::BadResponse(format!("{e}: {text}")))?;
+            let value = body
+                .map_err(|_| stalled(idle))?
+                .map_err(|_| ReasonError::BadResponse("invalid JSON".into()))?;
+            if let Some(kind) = Failure::embedded(&value) {
+                return Err(ReasonError::Provider(kind));
+            }
             let done = if anthropic_format {
                 anthropic::from_message(&value).map_err(ReasonError::BadResponse)?
             } else {
@@ -516,7 +518,6 @@ impl Reasoner {
                 on_text(t);
             }
             if let Some(u) = &done.usage {
-                tracing::info!(usage = %u, "tokens");
                 self.usage.add(u);
             }
             return Ok(done);
@@ -529,13 +530,13 @@ impl Reasoner {
             let chunk = tokio::time::timeout(idle, response.chunk())
                 .await
                 .map_err(|_| stalled(idle))?
-                .map_err(|e| ReasonError::Http(format!("stream interrupted: {e}")))?;
+                .map_err(|_| ReasonError::Http("stream interrupted".into()))?;
             let payloads = match &chunk {
                 Some(bytes) => decoder.push(bytes),
                 None => decoder.finish().into_iter().collect(),
             };
             for payload in payloads {
-                if let Some(text) = acc.feed(&payload).map_err(bad)? {
+                if let Some(text) = acc.feed(&payload)? {
                     on_text(&text);
                 }
             }
@@ -545,7 +546,6 @@ impl Reasoner {
         }
         let done = acc.finish().map_err(bad)?;
         if let Some(u) = &done.usage {
-            tracing::info!(usage = %u, "tokens");
             self.usage.add(u);
         }
         Ok(done)
@@ -587,7 +587,7 @@ impl Acc {
         }
     }
 
-    fn feed(&mut self, payload: &str) -> Result<Option<String>, String> {
+    fn feed(&mut self, payload: &str) -> Result<Option<String>, ReasonError> {
         match self {
             Self::Chat(a) => a.feed(payload),
             Self::Messages(a) => a.feed(payload),

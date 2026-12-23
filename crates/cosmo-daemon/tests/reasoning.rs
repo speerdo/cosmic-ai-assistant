@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use cosmo_daemon::engine::Engine;
 use cosmo_daemon::reflex::{Actuator, Reflex};
 use cosmo_gate::UtteranceSource;
-use cosmo_ipc::{Event, TurnResult};
+use cosmo_ipc::{Command, Event, Response, TurnResult};
 use cosmo_reason::tools::{ToolHost, function_schema};
 use cosmo_reflex::{AppIndex, Intent, Matcher};
 use serde_json::{Value, json};
@@ -26,6 +26,15 @@ async fn fake_api(responses: Vec<Vec<String>>) -> (String, Arc<AtomicUsize>) {
 
 /// [`fake_api`], also keeping each request's body.
 async fn fake_api_recording(responses: Vec<Vec<String>>) -> (String, Arc<AtomicUsize>, Bodies) {
+    scripted(responses.into_iter().map(Reply::Stream).collect()).await
+}
+
+enum Reply {
+    Stream(Vec<String>),
+    Http(u16, String),
+}
+
+async fn scripted(responses: Vec<Reply>) -> (String, Arc<AtomicUsize>, Bodies) {
     let bodies: Bodies = Arc::default();
     let seen = Arc::clone(&bodies);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -33,7 +42,7 @@ async fn fake_api_recording(responses: Vec<Vec<String>>) -> (String, Arc<AtomicU
     let count = Arc::new(AtomicUsize::new(0));
     let served = Arc::clone(&count);
     tokio::spawn(async move {
-        for payloads in responses {
+        for response in responses {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
@@ -57,6 +66,16 @@ async fn fake_api_recording(responses: Vec<Vec<String>>) -> (String, Arc<AtomicU
                 seen.lock().unwrap().push(v);
             }
             served.fetch_add(1, Ordering::SeqCst);
+            let payloads = match response {
+                Reply::Stream(parts) => parts,
+                Reply::Http(code, text) => {
+                    let reply = format!(
+                        "HTTP/1.1 {code} test\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{text}"
+                    );
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                    continue;
+                }
+            };
             let _ = sock
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -127,6 +146,7 @@ async fn engine(base: &str) -> (Engine, Arc<Tools>, tokio::sync::broadcast::Rece
     unsafe {
         std::env::set_var("COSMO_API_BASE", base);
         std::env::set_var("OPENAI_API_KEY", "sk-test");
+        std::env::set_var("COSMO_API_KEY", "sk-test");
     }
     let (events, rx) = tokio::sync::broadcast::channel::<Event>(64);
     let engine = Engine::new(cosmo_config::Config::default(), events).await;
@@ -377,4 +397,91 @@ async fn a_new_turn_cancels_the_turn_in_flight() {
     let sent = bodies[1]["messages"].to_string();
     assert!(!sent.contains("tool_call"), "{sent}");
     assert!(!sent.contains("do the slow thing"), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_reach_typed_and_spoken_turns_without_echoing_the_body() {
+    let _guard = exclusive().await;
+    let cases = [
+        (400, "missing_api_key", "can't access"),
+        (401, "authentication_error", "rejected"),
+        (402, "billing_error", "quota"),
+        (429, "insufficient_quota", "quota"),
+        (429, "rate_limit_error", "limiting"),
+        (503, "overloaded_error", "reach"),
+        (404, "model_not_found", "find the model"),
+        (500, "unknown", "failed"),
+    ];
+    for (code, kind, expected) in cases {
+        let body = json!({"error":{"type":kind,"message":"echo sk-test PRIVATE"}}).to_string();
+        let (base, _, _) = scripted(vec![
+            Reply::Http(code, body.clone()),
+            Reply::Http(code, body),
+        ])
+        .await;
+        let (engine, _, mut rx) = engine(&base).await;
+        let text = "Explain tides".to_owned();
+        let Response::Said {
+            result: TurnResult::Failed { reason },
+        } = engine.handle(Command::Say { text: text.clone() }).await
+        else {
+            panic!("expected typed failure")
+        };
+        assert!(
+            reason.contains(expected) && reason.contains("OpenAI"),
+            "{reason}"
+        );
+        assert!(!reason.contains("PRIVATE") && !reason.contains("sk-test"));
+        let spoken = engine.utterance(text, UtteranceSource::OpenMic).await;
+        assert!(matches!(spoken, TurnResult::Failed {reason:r} if r == reason));
+        let mut notices = 0;
+        while let Ok(event) = rx.try_recv() {
+            if let Event::AiFailure { reason: r } = event {
+                assert_eq!(r, reason);
+                notices += 1;
+            }
+        }
+        assert_eq!(notices, 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_ai_success_clears_the_diagnosis() {
+    let _guard = exclusive().await;
+    let (base, count, _) = scripted(vec![
+        Reply::Stream(vec![
+            json!({"error":{"code":401,"message":"PRIVATE"}}).to_string(),
+        ]),
+        Reply::Stream(vec![chunk(json!({"content":"ok"}), Some("stop"))]),
+    ])
+    .await;
+    let (engine, _, _) = engine(&base).await;
+    for (text, failed) in [
+        ("Explain tides", true),
+        ("next track", true),
+        ("Explain tides", false),
+    ] {
+        let result = engine.utterance(text.into(), UtteranceSource::Typed).await;
+        if text == "next track" {
+            assert!(matches!(result, TurnResult::Reflexed { .. }));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+        let Response::Status(status) = engine.handle(Command::Status).await else {
+            panic!()
+        };
+        let Response::Doctor(doctor) = engine.handle(Command::Doctor).await else {
+            panic!()
+        };
+        let check = doctor
+            .checks
+            .iter()
+            .find(|c| c.name == "token use")
+            .unwrap();
+        assert_eq!(check.ok, !failed);
+        assert_eq!(status.last_ai_failure.is_some(), failed);
+        if let Some(reason) = status.last_ai_failure {
+            assert!(reason.contains("rejected") && !reason.contains("PRIVATE"));
+            assert!(check.detail.contains(&reason));
+        }
+    }
 }

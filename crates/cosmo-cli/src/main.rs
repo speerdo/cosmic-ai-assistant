@@ -322,6 +322,7 @@ fn print_event(event: &Event) {
                 }
             )
         }
+        Event::AiFailure { reason } => eprintln!("[AI] {reason}"),
         Event::Reply { text } => println!("{text}"),
         Event::VoiceCacheProgress {
             voice, done, total, ..
@@ -470,6 +471,9 @@ fn render(response: Response) -> i32 {
                 status.commit.as_deref().unwrap_or("unknown")
             );
             println!("paused:    {}", status.paused);
+            if let Some(reason) = status.last_ai_failure {
+                println!("last AI failure: {reason}");
+            }
             if status.pending_holds.is_empty() {
                 println!("pending:   none");
             } else {
@@ -599,7 +603,7 @@ fn render(response: Response) -> i32 {
                         p.remote_models.len()
                     ),
                     (cosmo_ipc::Connect::Local, false) => "no local server".into(),
-                    (_, true) => "connected".into(),
+                    (_, true) => "key saved".into(),
                     (cosmo_ipc::Connect::Browser, false) => {
                         format!("sign in: cosmo auth-login --provider {}", p.name)
                     }
@@ -613,7 +617,7 @@ fn render(response: Response) -> i32 {
             0
         }
         Response::ReasoningSet { provider, model } => {
-            println!("cosmo now reasons with {provider} · {model}");
+            println!("Selected {provider} · {model}. Access unverified until the next AI request.");
             0
         }
         Response::SignInUrl { url, .. } => {
@@ -803,7 +807,7 @@ async fn first_run() -> i32 {
                     };
                     match cosmo_ipc::client::request(cmd).await {
                         Ok(Response::ReasoningSet { model, .. }) => println!(
-                            "cosmo now uses the local model {model}. If Ollama isn't installed: \
+                            "Selected local model {model}. Access unverified. If Ollama isn't installed: \
                              https://ollama.com/download, then `ollama pull {model}`."
                         ),
                         _ => println!("Start the daemon first, then: cosmo use local"),
@@ -927,7 +931,7 @@ async fn use_provider(provider: &cosmo_reason::provider::Preset) -> bool {
     };
     match cosmo_ipc::client::request(cmd).await {
         Ok(Response::ReasoningSet { provider, model }) => {
-            println!("cosmo now reasons with {provider} · {model}");
+            println!("Selected {provider} · {model}. Access unverified until the next AI request.");
         }
         Ok(Response::Error { message }) => {
             eprintln!("couldn't switch: {message}");
@@ -947,7 +951,7 @@ async fn use_provider(provider: &cosmo_reason::provider::Preset) -> bool {
                 return false;
             }
             println!(
-                "cosmo will reason with {} when the daemon starts",
+                "cosmo will reason with {} when the daemon starts. Access unverified.",
                 provider.name
             );
         }

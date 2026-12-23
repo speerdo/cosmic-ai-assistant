@@ -131,7 +131,7 @@ fn assistant_blocks(m: &Value) -> Vec<Value> {
 /// A whole (non-streamed) Messages response, as a chat-completions one.
 pub fn from_message(v: &Value) -> Result<Completed, String> {
     if v["type"] == "error" {
-        return Err(v["error"].to_string());
+        return Err("provider rejected the request".into());
     }
     let blocks = v["content"].as_array().cloned().unwrap_or_default();
     let mut usage = Usage::default();
@@ -234,8 +234,9 @@ pub struct Accumulator {
 
 impl Accumulator {
     /// Feed one event; returns any reply text it added.
-    pub fn feed(&mut self, payload: &str) -> Result<Option<String>, String> {
-        let e: Value = serde_json::from_str(payload).map_err(|err| format!("{err}: {payload}"))?;
+    pub fn feed(&mut self, payload: &str) -> Result<Option<String>, crate::ReasonError> {
+        let e: Value = serde_json::from_str(payload)
+            .map_err(|_| crate::ReasonError::BadResponse("invalid stream event".into()))?;
         let index = e["index"].as_u64().unwrap_or(0) as usize;
         match e["type"].as_str().unwrap_or("") {
             "message_start" => {
@@ -255,10 +256,11 @@ impl Accumulator {
                 self.blocks[index] = block;
             }
             "content_block_delta" => {
-                let block = self
-                    .blocks
-                    .get_mut(index)
-                    .ok_or_else(|| format!("delta for block {index} before its start"))?;
+                let block = self.blocks.get_mut(index).ok_or_else(|| {
+                    crate::ReasonError::BadResponse(format!(
+                        "delta for block {index} before its start"
+                    ))
+                })?;
                 let d = &e["delta"];
                 match d["type"].as_str().unwrap_or("") {
                     "text_delta" => {
@@ -304,7 +306,11 @@ impl Accumulator {
                 self.usage.delta(&e["usage"]);
             }
             "message_stop" => self.done = true,
-            "error" => return Err(format!("stream error: {}", e["error"])),
+            "error" => {
+                return Err(crate::ReasonError::Provider(crate::Failure::classify(
+                    200, &e,
+                )));
+            }
             // `ping` and anything newer.
             _ => {}
         }

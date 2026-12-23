@@ -40,6 +40,7 @@ fn every_response_variant_round_trips() {
             paused: false,
             version: "0.1.0".into(),
             commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            last_ai_failure: Some("Try again later.".into()),
             pending_holds: vec![hold()],
         }),
         // A build without git reports no commit.
@@ -48,6 +49,7 @@ fn every_response_variant_round_trips() {
             paused: false,
             version: "0.1.0".into(),
             commit: None,
+            last_ai_failure: None,
             pending_holds: vec![],
         }),
         Response::Doctor(DoctorReport {
@@ -199,6 +201,11 @@ fn daemon_messages_round_trip() {
         DaemonMessage::Event {
             event: Event::State {
                 state: State::Acting,
+            },
+        },
+        DaemonMessage::Event {
+            event: Event::AiFailure {
+                reason: "Try again later.".into(),
             },
         },
         DaemonMessage::Event {

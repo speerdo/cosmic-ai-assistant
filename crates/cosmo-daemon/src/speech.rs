@@ -804,7 +804,7 @@ pub fn speakable(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn markdown_is_not_read_out() {
         for (said, heard) in [
@@ -848,7 +848,7 @@ mod tests {
     /// stores a permit, so a release sent before the play future is first
     /// polled is not lost.
     #[derive(Default)]
-    struct FakeSink {
+    pub(crate) struct FakeSink {
         release: Arc<Notify>,
         played: Mutex<Vec<usize>>,
         stops: AtomicU64,
@@ -908,7 +908,7 @@ mod tests {
         }
     }
 
-    fn setup() -> (
+    pub(crate) fn setup() -> (
         Arc<Speech>,
         Arc<FakeSink>,
         Arc<StateCell>,
@@ -1398,7 +1398,7 @@ mod tests {
 
     /// Wait until `n` clips have been queued; their lengths (one sample per
     /// character with `FakeVoice`) say which sentences they were.
-    async fn played(sink: &FakeSink, n: usize) -> Vec<usize> {
+    pub(crate) async fn played(sink: &FakeSink, n: usize) -> Vec<usize> {
         for _ in 0..200 {
             let p = sink.played.lock().unwrap().clone();
             if p.len() >= n {

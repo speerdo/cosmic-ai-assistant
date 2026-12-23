@@ -164,21 +164,20 @@ impl OpenAiTts {
             .json(&body)
             .send()
             .await
-            .map_err(|e| TtsError::Network(e.to_string()))?;
+            .map_err(|e| TtsError::Network(e.without_url().to_string()))?;
 
         let status = response.status();
         if !status.is_success() {
             // 429 is its own state (retry later), not a generic failure.
-            let snippet = body_snippet(response).await;
             if status.as_u16() == 429 {
-                return Err(TtsError::RateLimited(snippet));
+                return Err(TtsError::RateLimited(status.to_string()));
             }
-            return Err(TtsError::Synthesis(format!("http {status}: {snippet}")));
+            return Err(TtsError::Synthesis(format!("http {status}")));
         }
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| TtsError::Network(e.to_string()))?;
+            .map_err(|e| TtsError::Network(e.without_url().to_string()))?;
         tracing::info!(status = %status, wav_bytes = bytes.len(), "speech received");
         Pcm::from_wav_bytes(&bytes)
     }
@@ -198,22 +197,6 @@ fn resolve_voice(voice: &str) -> Result<&'static str, TtsError> {
             provider: "openai".to_owned(),
             voice: voice.to_owned(),
         })
-}
-
-/// Error bodies can be long HTML; keep enough to identify, not enough to
-/// flood a log.
-async fn body_snippet(response: reqwest::Response) -> String {
-    let text = response.text().await.unwrap_or_default();
-    let text = text.trim();
-    if text.len() <= 200 {
-        text.to_owned()
-    } else {
-        let mut cut = 200;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        format!("{}…", &text[..cut])
-    }
 }
 
 #[cfg(test)]

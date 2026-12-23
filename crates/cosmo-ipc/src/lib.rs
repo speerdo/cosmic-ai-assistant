@@ -309,6 +309,8 @@ pub struct StatusInfo {
     /// from a daemon too old to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ai_failure: Option<String>,
     pub pending_holds: Vec<PendingHold>,
 }
 
@@ -408,6 +410,8 @@ pub enum Event {
     },
     /// Final reply text for the turn (what the overlay will later speak).
     Reply { text: String },
+    /// Fixed user-facing explanation and recovery instructions.
+    AiFailure { reason: String },
     /// Per-turn model usage + server-reported rate limit (invariant #7:
     /// logged every turn).
     Usage {

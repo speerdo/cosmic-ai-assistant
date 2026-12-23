@@ -25,6 +25,7 @@ pub mod ears;
 /// How long a held action waits for its confirm before it's cancelled.
 pub const HOLD_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
 
+mod ai_failure;
 pub mod engine;
 pub mod lock;
 pub mod reflex;

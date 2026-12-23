@@ -9,6 +9,7 @@ use crate::view::plain_words;
 /// The notification an event deserves, if any: (summary, body).
 pub fn for_event(event: &Event) -> Option<(String, String)> {
     match event {
+        Event::AiFailure { reason } => Some(("cosmo".into(), reason.clone())),
         Event::Held { token, action } => Some((
             "cosmo needs your confirmation".into(),
             format!(

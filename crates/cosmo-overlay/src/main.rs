@@ -111,6 +111,9 @@ impl cosmic::Application for Overlay {
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             Message::View(view) => {
+                if self.view.ai_failure != view.ai_failure {
+                    self.dismissed = None;
+                }
                 self.view = *view;
                 if self.dismissed.as_ref() != Some(&dismiss_key(&self.view)) {
                     self.dismissed = None;
@@ -274,6 +277,10 @@ fn send(cmd: cosmo_ipc::Command) -> Task<cosmic::Action<Message>> {
 /// The card: one line of state, then what goes with it.
 fn card(v: &View) -> Element<'_, Message> {
     let (title, detail): (&str, String) = match v.state {
+        State::Idle | State::Speaking if v.ai_failure.is_some() => (
+            "AI request failed",
+            v.ai_failure.as_ref().unwrap().0.clone(),
+        ),
         State::Listening => ("Listening", v.transcript.clone()),
         State::Thinking => ("Thinking", v.transcript.clone()),
         State::Acting => (

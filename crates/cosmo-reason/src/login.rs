@@ -257,15 +257,7 @@ async fn exchange(login: &BrowserLogin, code: &str, pkce: &Pkce) -> Result<Strin
         .map_err(|e| LoginError::Exchange(e.to_string()))?;
     let status = resp.status();
     if !status.is_success() {
-        // An error body carries no key; keep it short for the message.
-        let body: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
-        return Err(LoginError::Exchange(format!("{status}: {body}")));
+        return Err(LoginError::Exchange(format!("HTTP {status}")));
     }
     let reply: Reply = resp
         .json()
