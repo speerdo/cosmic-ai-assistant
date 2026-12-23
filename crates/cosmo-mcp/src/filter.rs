@@ -10,6 +10,11 @@
 //! everything else is dropped. It's a list of what to keep, not a search for
 //! secrets: a field the agent adds later stays out until it's added here.
 //! Output that doesn't have the expected shape is refused, never passed on.
+//!
+//! `get_app_state` also takes a screenshot unless it's told not to, of the
+//! whole desktop when no window is named, and returns it as text. A model
+//! can't see a picture that way, so Cosmo never asks for one
+//! ([`fix_arguments`]) and drops any that comes back.
 
 use serde_json::{Map, Value};
 
@@ -47,6 +52,10 @@ const ACCESSIBLE_APP: Keep = Keep::Fields {
 };
 
 /// A window: the process details of a terminal (`terminal`) are left out.
+///
+/// Titles are kept on purpose, because they're how the model and the user
+/// tell windows apart. A terminal can put the command it's running in its
+/// title, so a command line can still get through that way.
 const WINDOW: Keep = Keep::Fields {
     must: &["window_id"],
     fields: &[
@@ -96,8 +105,24 @@ const FOCUSED_WINDOW: Keep = Keep::Fields {
     ],
 };
 
+/// What the agent can do on this desktop: yes/no answers and fixed advice.
+const READINESS: Keep = Keep::Fields {
+    must: &[],
+    fields: &[
+        ("can_register_mcp_tools", Keep::Plain),
+        ("can_build_accessibility_tree", Keep::Plain),
+        ("can_query_windows", Keep::Plain),
+        ("can_focus_apps", Keep::Plain),
+        ("can_focus_windows", Keep::Plain),
+        ("can_send_development_input", Keep::Plain),
+        ("recommended_next_step", Keep::Plain),
+        ("blockers", Keep::Each(&Keep::Plain)),
+    ],
+};
+
 /// The accessibility tree is the point of this one, so it's kept whole. The
-/// `verbose` diagnostics are not: they hold process and session dumps.
+/// `verbose` diagnostics are not: they hold process and session dumps. Nor
+/// is `screenshot`, an image as base64 text.
 const GET_APP_STATE: Keep = Keep::Fields {
     must: &["accessibility_tree", "message"],
     fields: &[
@@ -109,9 +134,7 @@ const GET_APP_STATE: Keep = Keep::Fields {
         ("accessibility_tree", Keep::All),
         ("accessibility_tree_raw_count", Keep::Plain),
         ("accessibility_error", Keep::Plain),
-        ("screenshot", Keep::All),
-        ("screenshot_error", Keep::Plain),
-        ("readiness", Keep::All),
+        ("readiness", READINESS),
         ("message", Keep::Plain),
     ],
 };
@@ -166,9 +189,26 @@ const SETUP_WINDOW_TARGETING: Keep = Keep::Fields {
     ],
 };
 
-/// The rule for a tool, or `None` when its result has no app or window
-/// records. The last two aren't allowed by default, but a config can add
-/// them.
+/// The rest of the report is command output: processes, sockets, session
+/// paths.
+const DOCTOR: Keep = Keep::Fields {
+    must: &["readiness"],
+    fields: &[("readiness", READINESS)],
+};
+
+const SETUP_ACCESSIBILITY: Keep = Keep::Fields {
+    must: &["message"],
+    fields: &[
+        ("after", DOCTOR),
+        ("changed_accessibility", Keep::Plain),
+        ("requires_target_app_restart", Keep::Plain),
+        ("message", Keep::Plain),
+    ],
+};
+
+/// The rule for a tool, or `None` when its result has no app, window or
+/// process details. The last four aren't allowed by default, but a config
+/// can add them.
 fn rule(tool: &str) -> Option<&'static Keep> {
     Some(match tool {
         "list_apps" => &LIST_APPS,
@@ -178,8 +218,44 @@ fn rule(tool: &str) -> Option<&'static Keep> {
         "move_window" | "resize_window" => &CHANGE_WINDOW,
         "focused_window" => &FOCUSED_WINDOW,
         "setup_window_targeting" => &SETUP_WINDOW_TARGETING,
+        "doctor" => &DOCTOR,
+        "setup_accessibility" => &SETUP_ACCESSIBILITY,
         _ => return None,
     })
+}
+
+/// `get_app_state`'s screenshot switch.
+const INCLUDE_SCREENSHOT: &str = "include_screenshot";
+
+/// `get_app_state`'s other arguments that only shape the screenshot.
+const IMAGE_OPTIONS: &[&str] = &[
+    "max_width",
+    "max_height",
+    "max_bytes",
+    "scale",
+    "format",
+    "quality",
+];
+
+/// The arguments Cosmo decides, whatever the model sent.
+pub(crate) fn fix_arguments(tool: &str, args: &mut Map<String, Value>) {
+    if tool == "get_app_state" {
+        args.insert(INCLUDE_SCREENSHOT.to_owned(), Value::Bool(false));
+    }
+}
+
+/// Take the arguments [`fix_arguments`] decides, and those that then do
+/// nothing, out of the schema the model is shown.
+pub(crate) fn trim_schema(tool: &str, schema: &mut Map<String, Value>) {
+    if tool != "get_app_state" {
+        return;
+    }
+    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+        properties.remove(INCLUDE_SCREENSHOT);
+        for option in IMAGE_OPTIONS {
+            properties.remove(*option);
+        }
+    }
 }
 
 /// `text`, a result of `tool`, reduced to what the model may see.
@@ -334,6 +410,52 @@ mod tests {
         // The screen's own content still comes through.
         let text = for_model("get_app_state", state.to_string()).unwrap();
         assert!(text.contains("push button") && text.contains("Save"));
+    }
+
+    #[test]
+    fn a_screenshot_that_comes_back_anyway_is_dropped() {
+        let raw = json!({
+            "accessibility_tree": [],
+            "screenshot": { "data_url": "data:image/png;base64,bWFkZS11cA==", "width": 8 },
+            "message": "ok",
+        });
+        assert_eq!(
+            for_model("get_app_state", raw.to_string()),
+            Ok(json!({ "accessibility_tree": [], "message": "ok" }).to_string())
+        );
+    }
+
+    /// Reports from the setup tools keep the advice, not the command output.
+    #[test]
+    fn diagnostics_keep_only_readiness() {
+        let report = json!({
+            "platform": { "xauthority": SECRET },
+            "input": { "ydotoold": { "ok": true, "detail": SECRET } },
+            "readiness": { "can_query_windows": true, "blockers": ["demo blocker"] },
+        });
+        let setup = json!({
+            "before": report,
+            "accessibility_command": { "ok": false, "detail": SECRET },
+            "after": report,
+            "changed_accessibility": false,
+            "message": "demo message",
+        });
+        for (tool, raw) in [("doctor", &report), ("setup_accessibility", &setup)] {
+            let text = for_model(tool, raw.to_string()).expect(tool);
+            assert!(!text.contains(SECRET), "{tool} leaked: {text}");
+            assert!(text.contains("demo blocker"), "{tool}: {text}");
+        }
+    }
+
+    /// A failed call has no window to report, and says why.
+    #[test]
+    fn a_failed_call_keeps_its_error() {
+        let raw = json!({
+            "ok": false, "implemented": true, "backend": "demo", "focus": null,
+            "error": "demo: no such window", "permissions_hint": "demo hint",
+        });
+        let text = for_model("activate_window", raw.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), raw);
     }
 
     #[test]

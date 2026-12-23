@@ -18,6 +18,7 @@ fn test_config() -> Config {
         allowed_tools: vec![
             "list_windows".into(),
             "list_apps".into(),
+            "get_app_state".into(),
             "click".into(),
             "screenshot".into(),
             "press_key".into(),
@@ -185,4 +186,37 @@ async fn output_in_the_wrong_shape_is_an_error_without_the_text() {
         assert!(!shown.contains("made-up-token-123"), "{shown}");
         assert!(!shown.contains("unstructured"), "{shown}");
     }
+}
+
+/// `get_app_state` takes a screenshot unless told not to. Cosmo always tells
+/// it not to, even when the model asks, and drops an image sent anyway.
+#[tokio::test]
+async fn get_app_state_never_carries_a_screenshot() {
+    let host = McpHost::connect(Arc::new(test_config())).await.unwrap();
+    for asked in [
+        serde_json::json!({ "window_id": 7 }),
+        serde_json::json!({ "window_id": 7, "include_screenshot": true }),
+    ] {
+        let args = asked.as_object().unwrap().clone();
+        let text = host.call_agent_tool("get_app_state", args).await.unwrap();
+        assert!(text.contains("Save"), "{text}");
+        assert!(!text.contains("base64"), "{text}");
+        assert!(!text.contains("bWFkZS11cA"), "{text}");
+
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let received: serde_json::Value =
+            serde_json::from_str(result["message"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            received,
+            serde_json::json!({ "window_id": 7, "include_screenshot": false })
+        );
+    }
+
+    // The model isn't offered the arguments either.
+    let tools = host.registered_tools();
+    let tool = tools.iter().find(|t| t.name == "get_app_state").unwrap();
+    assert_eq!(
+        tool.input_schema["properties"],
+        serde_json::json!({ "window_id": { "type": "integer" } })
+    );
 }

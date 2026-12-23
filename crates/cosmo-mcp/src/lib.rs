@@ -11,6 +11,8 @@
 //! - Adding another MCP server later is config, not code.
 //! - The model never sees a process's command line: app and window results
 //!   are reduced to named fields first (`filter.rs`).
+//! - No screenshot reaches the model as text: `get_app_state` is always
+//!   called without one.
 
 mod filter;
 
@@ -40,9 +42,9 @@ pub struct RegisteredTool {
     /// Gate inputs.
     pub read_only: bool,
     pub destructive: bool,
-    /// The tool's JSON-Schema parameters, exactly as the agent advertised
-    /// them. Passed through to the model unchanged: dropping it and sending
-    /// a bare `{"type": "object"}` tells the model that `click` exists but
+    /// The tool's JSON-Schema parameters as the agent advertised them, less
+    /// the few Cosmo decides itself (`filter::trim_schema`). Sending a bare
+    /// `{"type": "object"}` instead tells the model that `click` exists but
     /// nothing about `x`/`y`, so it calls it with invented arguments.
     pub input_schema: Value,
     /// Where it executes.
@@ -120,10 +122,15 @@ impl McpHost {
 
     /// Execute an agent tool call. Returns the result text the model may
     /// see: app and window records are reduced to named fields.
-    pub async fn call_agent_tool(&self, name: &str, args: JsonObject) -> Result<String, HostError> {
+    pub async fn call_agent_tool(
+        &self,
+        name: &str,
+        mut args: JsonObject,
+    ) -> Result<String, HostError> {
         if !self.agent_tools.contains_key(name) {
             return Err(HostError::NotAllowed(name.to_owned()));
         }
+        filter::fix_arguments(name, &mut args);
         let agent = self.live_agent().await?;
         match tokio::time::timeout(self.call_timeout, agent.call(name, args)).await {
             Ok(Ok(text)) => filter::for_model(name, text).map_err(|filter::Unexpected| {
@@ -215,6 +222,8 @@ impl AgentConnection {
                 continue;
             }
             let (read_only, destructive) = annotations_of(&tool);
+            let mut input_schema = (*tool.input_schema).clone();
+            filter::trim_schema(&tool.name, &mut input_schema);
             tools.insert(
                 tool.name.to_string(),
                 RegisteredTool {
@@ -222,7 +231,7 @@ impl AgentConnection {
                     description: tool.description.unwrap_or_default().to_string(),
                     read_only,
                     destructive,
-                    input_schema: Value::Object((*tool.input_schema).clone()),
+                    input_schema: Value::Object(input_schema),
                     origin: ToolOrigin::Agent,
                 },
             );
