@@ -287,7 +287,10 @@ async fn exchange(
         if n == 0 {
             return Err("daemon closed the connection".into());
         }
-        match serde_json::from_slice::<DaemonMessage>(&buf)? {
+        let Some(message) = DaemonMessage::decode(&buf)? else {
+            continue;
+        };
+        match message {
             DaemonMessage::Event { event } => print_event(&event),
             // A structured error renders its message and exits 1 (general
             // error). Exit 2 is reserved for gate denials, which arrive as
@@ -322,6 +325,7 @@ fn print_event(event: &Event) {
                 }
             )
         }
+        Event::AiFailure { reason } => eprintln!("[AI] {reason}"),
         Event::Reply { text } => println!("{text}"),
         Event::VoiceCacheProgress {
             voice, done, total, ..
@@ -416,7 +420,10 @@ async fn listen(mut stream: UnixStream) -> Result<i32, Box<dyn std::error::Error
         if n == 0 {
             return Err("daemon closed the connection".into());
         }
-        match serde_json::from_slice::<DaemonMessage>(&buf)? {
+        let Some(message) = DaemonMessage::decode(&buf)? else {
+            continue;
+        };
+        match message {
             DaemonMessage::Response {
                 response: Response::Listening { active: true },
                 ..
@@ -452,7 +459,7 @@ async fn watch_transcripts(
             eprintln!("daemon stopped");
             return Ok(3);
         }
-        if let DaemonMessage::Event { event } = serde_json::from_slice::<DaemonMessage>(&buf)? {
+        if let Some(DaemonMessage::Event { event }) = DaemonMessage::decode(&buf)? {
             printer.print(&event);
         }
     }
@@ -470,6 +477,9 @@ fn render(response: Response) -> i32 {
                 status.commit.as_deref().unwrap_or("unknown")
             );
             println!("paused:    {}", status.paused);
+            if let Some(reason) = status.last_ai_failure {
+                println!("last AI failure: {reason}");
+            }
             if status.pending_holds.is_empty() {
                 println!("pending:   none");
             } else {
@@ -599,7 +609,7 @@ fn render(response: Response) -> i32 {
                         p.remote_models.len()
                     ),
                     (cosmo_ipc::Connect::Local, false) => "no local server".into(),
-                    (_, true) => "connected".into(),
+                    (_, true) => "key saved".into(),
                     (cosmo_ipc::Connect::Browser, false) => {
                         format!("sign in: cosmo auth-login --provider {}", p.name)
                     }
@@ -613,7 +623,7 @@ fn render(response: Response) -> i32 {
             0
         }
         Response::ReasoningSet { provider, model } => {
-            println!("cosmo now reasons with {provider} · {model}");
+            println!("Selected {provider} · {model}. Access unverified until the next AI request.");
             0
         }
         Response::SignInUrl { url, .. } => {
@@ -803,7 +813,7 @@ async fn first_run() -> i32 {
                     };
                     match cosmo_ipc::client::request(cmd).await {
                         Ok(Response::ReasoningSet { model, .. }) => println!(
-                            "cosmo now uses the local model {model}. If Ollama isn't installed: \
+                            "Selected local model {model}. Access unverified. If Ollama isn't installed: \
                              https://ollama.com/download, then `ollama pull {model}`."
                         ),
                         _ => println!("Start the daemon first, then: cosmo use local"),
@@ -884,9 +894,19 @@ async fn auth_login(named: Option<String>, paste: bool) -> i32 {
         return 1;
     }
     println!(
-        "Connected: the {} key is in the Secret Service (application=cosmo, provider={}).",
-        provider.name, provider.name
+        "{} key saved. Access unverified until the next AI request.",
+        provider.name
     );
+    // The CLI writes the keyring directly, even if cosmod isn't running.
+    // Only send the provider name to invalidate an already loaded key.
+    match cosmo_ipc::client::request(Command::KeyChanged {
+        provider: provider.name.into(),
+    })
+    .await
+    {
+        Ok(Response::KeyStored { .. }) | Err(cosmo_ipc::client::RequestError::NotRunning) => {}
+        _ => eprintln!("Restart cosmo to load the saved key."),
+    }
     let configured = cosmo_config::load().map(|c| c.provider).unwrap_or_default();
     if configured != provider.name && !use_provider(provider).await {
         println!(
@@ -927,7 +947,7 @@ async fn use_provider(provider: &cosmo_reason::provider::Preset) -> bool {
     };
     match cosmo_ipc::client::request(cmd).await {
         Ok(Response::ReasoningSet { provider, model }) => {
-            println!("cosmo now reasons with {provider} · {model}");
+            println!("Selected {provider} · {model}. Access unverified until the next AI request.");
         }
         Ok(Response::Error { message }) => {
             eprintln!("couldn't switch: {message}");
@@ -947,7 +967,7 @@ async fn use_provider(provider: &cosmo_reason::provider::Preset) -> bool {
                 return false;
             }
             println!(
-                "cosmo will reason with {} when the daemon starts",
+                "cosmo will reason with {} when the daemon starts. Access unverified.",
                 provider.name
             );
         }

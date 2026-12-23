@@ -254,23 +254,15 @@ async fn exchange(login: &BrowserLogin, code: &str, pkce: &Pkce) -> Result<Strin
         }))
         .send()
         .await
-        .map_err(|e| LoginError::Exchange(e.to_string()))?;
+        .map_err(|e| LoginError::Exchange(e.without_url().to_string()))?;
     let status = resp.status();
     if !status.is_success() {
-        // An error body carries no key; keep it short for the message.
-        let body: String = resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
-        return Err(LoginError::Exchange(format!("{status}: {body}")));
+        return Err(LoginError::Exchange(format!("HTTP {status}")));
     }
     let reply: Reply = resp
         .json()
         .await
-        .map_err(|e| LoginError::Exchange(format!("unexpected reply: {e}")))?;
+        .map_err(|e| LoginError::Exchange(format!("unexpected reply: {}", e.without_url())))?;
     if reply.key.trim().is_empty() {
         return Err(LoginError::Exchange("the reply had an empty key".into()));
     }

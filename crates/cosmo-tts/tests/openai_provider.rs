@@ -208,7 +208,7 @@ async fn http_error_maps_to_synthesis_with_status() {
     assert!(matches!(err, TtsError::Synthesis(_)), "{err:?}");
     let msg = err.to_string();
     assert!(msg.contains("401"), "{msg}");
-    assert!(msg.contains("bad key"), "{msg}");
+    assert!(!msg.contains("bad key"), "{msg}");
     // The key itself never appears in an error string.
     assert!(!msg.contains("sk-test-KEY"), "{msg}");
 }

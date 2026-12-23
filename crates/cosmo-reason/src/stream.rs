@@ -81,15 +81,15 @@ pub struct Completed {
 
 impl Accumulator {
     /// Take one payload. Returns the text it added, if any.
-    pub fn feed(&mut self, payload: &str) -> Result<Option<String>, String> {
+    pub fn feed(&mut self, payload: &str) -> Result<Option<String>, crate::ReasonError> {
         if payload.trim() == "[DONE]" {
             self.done = true;
             return Ok(None);
         }
         let chunk: Value = serde_json::from_str(payload)
-            .map_err(|e| format!("bad stream chunk ({e}): {payload}"))?;
-        if let Some(err) = chunk.get("error") {
-            return Err(format!("the API reported an error mid-stream: {err}"));
+            .map_err(|_| crate::ReasonError::BadResponse("invalid stream chunk".into()))?;
+        if let Some(kind) = crate::Failure::embedded(&chunk) {
+            return Err(crate::ReasonError::Provider(kind));
         }
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(usage.clone());
@@ -262,11 +262,16 @@ mod tests {
     #[test]
     fn errors_mid_stream_and_garbage_are_reported() {
         let mut a = Accumulator::default();
-        assert!(
-            a.feed(r#"{"error":{"message":"overloaded"}}"#)
-                .unwrap_err()
-                .contains("overloaded")
-        );
-        assert!(Accumulator::default().feed("not json").is_err());
+        assert!(matches!(
+            a.feed(r#"{"error":{"message":"PRIVATE"}}"#),
+            Err(crate::ReasonError::Provider(crate::Failure::Other))
+        ));
+        let error = json!({"choices":[{"finish_reason":"error","error":{"code":429},"delta":{"content":"PRIVATE"}}]});
+        assert!(matches!(
+            a.feed(&error.to_string()),
+            Err(crate::ReasonError::Provider(crate::Failure::RateLimited))
+        ));
+        let err = Accumulator::default().feed("PRIVATE").unwrap_err();
+        assert!(!format!("{err:?}").contains("PRIVATE"));
     }
 }

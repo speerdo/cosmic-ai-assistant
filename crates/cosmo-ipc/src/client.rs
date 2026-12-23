@@ -39,7 +39,11 @@ pub fn subscribe_at(path: PathBuf) -> mpsc::UnboundedReceiver<Update> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
-            if let Ok(stream) = UnixStream::connect(&path).await {
+            // Older daemons ignore blank lines. A new daemon needs to
+            // distinguish this stream from a not-yet-read one-shot command.
+            if let Ok(mut stream) = UnixStream::connect(&path).await
+                && stream.write_all(b"\n").await.is_ok()
+            {
                 if tx.send(Update::Connected).is_err() {
                     return;
                 }
@@ -98,9 +102,9 @@ pub async fn request_at(path: &std::path::Path, cmd: Command) -> Result<Response
             .await
             .map_err(|e| RequestError::Protocol(e.to_string()))?
             .ok_or_else(|| RequestError::Protocol("closed before responding".into()))?;
-        match serde_json::from_str::<DaemonMessage>(&line) {
-            Ok(DaemonMessage::Response { response, .. }) => return Ok(response),
-            Ok(DaemonMessage::Event { .. }) => {}
+        match DaemonMessage::decode(line.as_bytes()) {
+            Ok(Some(DaemonMessage::Response { response, .. })) => return Ok(response),
+            Ok(_) => {}
             Err(e) => return Err(RequestError::Protocol(e.to_string())),
         }
     }
@@ -120,6 +124,9 @@ mod tests {
 
     async fn serve_one(listener: &UnixListener, events: &[Event]) {
         let (mut s, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut s).read_line(&mut line).await.unwrap();
+        assert_eq!(line, "\n");
         for e in events {
             let msg = DaemonMessage::Event { event: e.clone() };
             let line = serde_json::to_string(&msg).unwrap() + "\n";
@@ -180,6 +187,10 @@ mod tests {
             let req: Request =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             assert!(matches!(req.cmd, Command::Confirm { ref token } if token == "abc"));
+            write
+                .write_all(b"{\"kind\":\"event\",\"event\":{\"type\":\"future_action\"}}\n")
+                .await
+                .unwrap();
             for msg in [
                 DaemonMessage::Event {
                     event: Event::State {

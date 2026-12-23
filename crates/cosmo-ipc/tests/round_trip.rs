@@ -40,6 +40,7 @@ fn every_response_variant_round_trips() {
             paused: false,
             version: "0.1.0".into(),
             commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            last_ai_failure: Some("Try again later.".into()),
             pending_holds: vec![hold()],
         }),
         // A build without git reports no commit.
@@ -48,6 +49,7 @@ fn every_response_variant_round_trips() {
             paused: false,
             version: "0.1.0".into(),
             commit: None,
+            last_ai_failure: None,
             pending_holds: vec![],
         }),
         Response::Doctor(DoctorReport {
@@ -152,6 +154,9 @@ fn every_command_round_trips() {
     for cmd in [
         Command::Status,
         Command::Doctor,
+        Command::KeyChanged {
+            provider: "openai".into(),
+        },
         Command::Say {
             text: "run htop".into(),
         },
@@ -199,6 +204,11 @@ fn daemon_messages_round_trip() {
         DaemonMessage::Event {
             event: Event::State {
                 state: State::Acting,
+            },
+        },
+        DaemonMessage::Event {
+            event: Event::AiFailure {
+                reason: "Try again later.".into(),
             },
         },
         DaemonMessage::Event {
@@ -313,6 +323,7 @@ fn status_without_a_commit_still_reads() {
         panic!("not a status");
     };
     assert_eq!(status.commit, None);
+    assert_eq!(status.last_ai_failure, None);
 }
 
 /// The other direction: an old client reads a new daemon's status. `Old` is
@@ -334,6 +345,7 @@ fn a_client_from_before_commit_reads_a_new_status() {
         paused: false,
         version: "0.1.0".into(),
         commit: Some("0123456789abcdef0123456789abcdef01234567-dirty".into()),
+        last_ai_failure: Some("Check the connection.".into()),
         pending_holds: vec![hold()],
     }))
     .unwrap();

@@ -33,6 +33,8 @@ pub struct View {
     pub holds: Vec<Hold>,
     /// The reply being spoken.
     pub reply: String,
+    /// A brief notice, independent of speech playback and pending holds.
+    pub ai_failure: Option<(String, std::time::Instant)>,
     /// Recent mic levels for the waveform, 0–1, newest last.
     pub levels: Vec<f32>,
     /// A voice's phrases rendering: (voice, done, total).
@@ -48,6 +50,7 @@ impl Default for View {
             action: None,
             holds: Vec::new(),
             reply: String::new(),
+            ai_failure: None,
             levels: vec![0.0; WAVE_POINTS],
             voice_render: None,
         }
@@ -60,7 +63,10 @@ impl View {
     /// to see.
     pub fn visible(&self) -> bool {
         self.connected
-            && (self.state != State::Idle || !self.holds.is_empty() || self.voice_render.is_some())
+            && (self.ai_failure.is_some()
+                || self.state != State::Idle
+                || !self.holds.is_empty()
+                || self.voice_render.is_some())
     }
 
     /// The daemon went away (or came back): the overlay shows nothing while
@@ -81,6 +87,9 @@ impl View {
         let before = self.clone();
         match event {
             Event::State { state } => {
+                if !matches!(state, State::Idle | State::Speaking) {
+                    self.ai_failure = None;
+                }
                 // A new recording starts with a clean slate.
                 if *state == State::Listening && self.state != State::Listening {
                     self.transcript.clear();
@@ -111,7 +120,13 @@ impl View {
                 }
             }
             Event::HoldResolved { token, .. } => self.holds.retain(|h| &h.token != token),
-            Event::Reply { text } => self.reply.clone_from(text),
+            Event::AiFailure { reason } => {
+                self.ai_failure = Some((reason.clone(), std::time::Instant::now()));
+            }
+            Event::Reply { text } => {
+                self.ai_failure = None;
+                self.reply.clone_from(text);
+            }
             Event::VoiceCacheProgress {
                 voice, done, total, ..
             } => self.voice_render = Some((voice.clone(), *done, *total)),
@@ -132,6 +147,11 @@ impl View {
     /// whether anything visible changed.
     pub fn reconcile(&mut self, status: &cosmo_ipc::StatusInfo) -> bool {
         let before = self.clone();
+        if let Some((reason, since)) = &self.ai_failure
+            && (status.last_ai_failure.as_ref() != Some(reason) || since.elapsed().as_secs() >= 12)
+        {
+            self.ai_failure = None;
+        }
         // Mid-listen the events are authoritative (and ~20 a second).
         if self.state != State::Listening || status.state != State::Idle {
             self.state = status.state;
@@ -149,7 +169,7 @@ impl View {
         if self.state == State::Idle {
             self.action = None;
         }
-        self.visible_part() != before.visible_part()
+        self.ai_failure != before.ai_failure || self.visible_part() != before.visible_part()
     }
 
     /// Everything but the waveform, for the check above.
@@ -440,12 +460,40 @@ mod tests {
         assert!(level(0.03) > 0.3 && level(0.03) < 0.6); // quiet speech
     }
 
+    #[test]
+    fn failure_survives_speech_then_expires_or_yields_to_new_work() {
+        let mut v = View::default();
+        v.set_connected(true);
+        let reason = "Check your connection.".to_string();
+        let failed = Event::AiFailure {
+            reason: reason.clone(),
+        };
+        let mut snapshot = status(State::Idle, &[]);
+        snapshot.last_ai_failure = Some(reason);
+        v.apply(&failed);
+        v.apply(&Event::State {
+            state: State::Speaking,
+        });
+        v.apply(&Event::State { state: State::Idle });
+        v.reconcile(&snapshot);
+        assert!(v.visible());
+        v.ai_failure.as_mut().unwrap().1 -= std::time::Duration::from_secs(13);
+        assert!(v.reconcile(&snapshot));
+        assert!(!v.visible());
+        v.apply(&failed);
+        v.apply(&Event::State {
+            state: State::Thinking,
+        });
+        assert!(v.ai_failure.is_none());
+    }
+
     fn status(state: State, holds: &[&str]) -> cosmo_ipc::StatusInfo {
         cosmo_ipc::StatusInfo {
             state,
             paused: false,
             version: "0".into(),
             commit: None,
+            last_ai_failure: None,
             pending_holds: holds
                 .iter()
                 .map(|t| cosmo_ipc::PendingHold {

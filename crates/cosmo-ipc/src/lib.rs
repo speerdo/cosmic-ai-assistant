@@ -14,7 +14,9 @@
 //!   request or a broadcast [`Event`].
 //!
 //! Responses match request ids so a client streaming events during `say`
-//! can route interleaved messages correctly.
+//! can route interleaved messages correctly. A subscriber sends an empty
+//! line (ignored by older daemons) to opt into AI failure events. Until
+//! then only Say requests get those events. All other broadcasts are unchanged.
 //!
 //! ## Exit codes (CLI)
 //!
@@ -133,6 +135,8 @@ pub enum Command {
     /// Begin a browser sign-in. Answered at once with the URL for the
     /// asking client to open; the outcome arrives as [`Event::SignIn`].
     SignInStart { provider: String },
+    /// The CLI has saved the key separately. Invalidate the cached client.
+    KeyChanged { provider: String },
     /// Store a pasted API key for `provider` in the Secret Service.
     StoreKey { provider: String, key: Redacted },
 }
@@ -158,6 +162,23 @@ pub enum DaemonMessage {
     Response { id: u64, response: Response },
     /// Broadcast event; sent to every connected client.
     Event { event: Event },
+}
+
+impl DaemonMessage {
+    /// Ignore unfamiliar broadcasts during an upgrade, never a bad reply.
+    pub fn decode(line: &[u8]) -> serde_json::Result<Option<Self>> {
+        match serde_json::from_slice(line) {
+            Ok(message) => Ok(Some(message)),
+            Err(error) => {
+                let envelope: serde_json::Value = serde_json::from_slice(line)?;
+                if envelope["kind"] == "event" && envelope["event"]["type"].is_string() {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
 }
 
 /// Daemon reply to a specific [`Command`].
@@ -309,6 +330,8 @@ pub struct StatusInfo {
     /// from a daemon too old to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ai_failure: Option<String>,
     pub pending_holds: Vec<PendingHold>,
 }
 
@@ -408,6 +431,8 @@ pub enum Event {
     },
     /// Final reply text for the turn (what the overlay will later speak).
     Reply { text: String },
+    /// Fixed user-facing explanation and recovery instructions.
+    AiFailure { reason: String },
     /// Per-turn model usage + server-reported rate limit (invariant #7:
     /// logged every turn).
     Usage {
