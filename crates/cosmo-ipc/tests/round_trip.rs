@@ -82,6 +82,7 @@ fn every_response_variant_round_trips() {
                 details: Some(HoldDetails("Press: Enter".into())),
                 token: "38e1b3fb".into(),
                 summary: "ok".into(),
+                continues: false,
             },
         },
         Response::Said {
@@ -107,6 +108,7 @@ fn every_response_variant_round_trips() {
                 details: Some(HoldDetails("Press: Enter".into())),
                 token: "38e1b3fb".into(),
                 summary: "installed".into(),
+                continues: true,
             },
         },
         Response::Confirm {
@@ -213,6 +215,7 @@ fn daemon_messages_round_trip() {
                     details: Some(HoldDetails("Press: Enter".into())),
                     token: "38e1b3fb".into(),
                     summary: "installed".into(),
+                    continues: true,
                 },
             },
         },
@@ -430,11 +433,13 @@ fn a_client_from_before_hold_details_reads_new_messages() {
             token: "t".into(),
             summary: "a".into(),
             details: details.clone(),
+            continues: false,
         }),
         serde_json::to_string(&TurnResult::ConfirmedLocally {
             token: "t".into(),
             summary: "a".into(),
             details,
+            continues: false,
         }),
     ] {
         let (Old::Held {

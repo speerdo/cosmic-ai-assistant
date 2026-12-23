@@ -8,6 +8,8 @@
 //! fix: gate semantics have to be exercised through the caller that actually
 //! uses them.
 
+mod common;
+
 use cosmo_daemon::engine::Engine;
 use cosmo_ipc::{Command, ConfirmOutcome, Event, Response};
 use serde_json::json;
@@ -15,7 +17,9 @@ use serde_json::json;
 async fn engine() -> Engine {
     let (events, _rx) = tokio::sync::broadcast::channel::<Event>(64);
     // No agent is connected here; the gate and the hold queue are under test.
-    Engine::new(cosmo_config::Config::default(), events).await
+    let engine = Engine::new(cosmo_config::Config::default(), events).await;
+    common::attach(&engine);
+    engine
 }
 
 /// A hold parked in one turn is released by a `cosmo confirm <token>` — the
@@ -30,11 +34,9 @@ async fn cli_confirm_resolves_a_hold_parked_this_turn() {
 
     // Turn 1: the user says something that parks a gated call.
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "systemctl poweroff"}),
-        "shut the machine down".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "systemctl poweroff"}))
+        .await;
     assert_eq!(gate.pending().len(), 1);
 
     // `cosmo confirm <token>` over the socket.
@@ -59,11 +61,9 @@ async fn confirm_is_single_use_and_token_specific() {
     let engine = engine().await;
     let gate = engine.gate();
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "reboot"}),
-        "reboot".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "reboot"}))
+        .await;
 
     let first = engine
         .handle(Command::Confirm {
@@ -88,11 +88,9 @@ async fn confirm_is_single_use_and_token_specific() {
     );
 
     gate.begin_turn();
-    let _parked = gate.park(
-        "run_in_terminal",
-        json!({"command": "reboot"}),
-        "reboot".to_owned(),
-    );
+    let _parked = engine
+        .hold("run_in_terminal", json!({"command": "reboot"}))
+        .await;
     let wrong = engine
         .handle(Command::Confirm {
             token: "deadbeef".to_owned(),
@@ -113,11 +111,9 @@ async fn cancel_discards_without_executing() {
     let engine = engine().await;
     let gate = engine.gate();
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "reboot"}),
-        "reboot".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "reboot"}))
+        .await;
 
     let response = engine
         .handle(Command::Cancel {
@@ -144,11 +140,9 @@ async fn cancelling_the_last_hold_leaves_waiting() {
     let engine = engine().await;
     let gate = engine.gate();
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "apt install cowsay"}),
-        "install cowsay".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "apt install cowsay"}))
+        .await;
     engine.set_state(cosmo_ipc::State::Waiting);
 
     let response = engine.handle(Command::Cancel { token }).await;
@@ -171,11 +165,9 @@ async fn open_mic_confirm_is_refused_and_key_held_confirm_executes() {
     let engine = engine().await;
     let gate = engine.gate();
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "echo held"}),
-        "a held command".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "echo held"}))
+        .await;
 
     for phrase in ["confirm", "Yes.", "go ahead"] {
         match engine
@@ -207,11 +199,9 @@ async fn typed_confirm_still_resolves_a_hold() {
     let engine = engine().await;
     let gate = engine.gate();
     gate.begin_turn();
-    gate.park(
-        "run_in_terminal",
-        json!({"command": "echo held"}),
-        "a held command".to_owned(),
-    );
+    engine
+        .hold("run_in_terminal", json!({"command": "echo held"}))
+        .await;
     match engine
         .handle(Command::Say {
             text: "confirm".into(),
@@ -234,11 +224,9 @@ async fn unconfirmed_holds_expire_without_running() {
     let engine = Engine::new(cosmo_config::Config::default(), events).await;
     let gate = engine.gate();
     gate.begin_turn();
-    let token = gate.park(
-        "run_in_terminal",
-        json!({"command": "systemctl poweroff"}),
-        "shut the machine down".to_owned(),
-    );
+    let token = engine
+        .hold("run_in_terminal", json!({"command": "systemctl poweroff"}))
+        .await;
     assert_eq!(
         engine.expire_holds(std::time::Duration::from_secs(120)),
         0,

@@ -23,7 +23,7 @@ output, tool results). Any of them can try to steer the model.
 | Defence | What it does |
 |---|---|
 | Policy gate | Every tool call is judged before it runs: allow, hold for confirmation, or deny. The gate is stricter than the MCP agent's own hints. |
-| Hold and confirm | Destructive actions wait. A spoken "confirm" counts only if it was spoken during a physical Right Ctrl hold, so nothing the mic picks up can approve an action. A confirmation and the request it approves can't come from the same model response. |
+| Hold and confirm | Destructive actions wait. A spoken "confirm" counts only if it was spoken during a physical Right Ctrl hold, so nothing the mic picks up can approve an action. A confirmation and the request it approves can't come from the same model response. Just before the call runs, the screen lock, the gate and what it acts on are checked again ([details](docs/confirm-continue.md)); its result then goes to your AI provider like any tool result. |
 | Command matcher | Shell commands (and any text typed through `dictate`) are checked against deny and hold lists. Wrappers like `bash -c` don't launder a command. |
 | Reflex allowlist | The no-model fast path can only reach a fixed set of safe verbs. |
 | No `run_shell` | The MCP agent's raw shell tool is never registered. |

@@ -5,6 +5,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod common;
+
 use cosmo_daemon::engine::Engine;
 use cosmo_daemon::reflex::{Actuator, Reflex};
 use cosmo_gate::UtteranceSource;
@@ -156,6 +158,7 @@ async fn engine(base: &str) -> (Engine, Arc<Tools>, tokio::sync::broadcast::Rece
         Matcher::new(AppIndex::default()),
         Arc::new(NoopActuator),
     ));
+    common::attach(&engine);
     (engine, tools, rx)
 }
 

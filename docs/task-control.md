@@ -66,8 +66,8 @@ stop phrase is discarded without being shown or logged.
 ## Deadline
 
 `task_deadline_secs` (default 180) limits one task. Time spent waiting for the
-user doesn't count: a hold ends the task, and a confirmed action starts with a
-fresh limit. When the limit is reached the task is cut like a Stop, and Cosmo
+user doesn't count: a task that carries on after a confirmation gets the time
+it had left, at least 30 s. When the limit is reached the task is cut like a Stop, and Cosmo
 says what finished and what didn't.
 
 ## History after a cut
@@ -101,13 +101,7 @@ stopped. With no task in hand it is `Waiting` if an action is held, else
 
 A held action is cancelled by Stop, by a new instruction, by `cosmo cancel`,
 or by expiry (120 s). Its history entry is rewritten from "HELD" to "NOT RUN".
-A confirmed one reads "confirmed and running" until it ends, then says how it
-ended. Its output is not added: that would send it to the provider, and doing
-that is CAA-13's job.
-
-## For CAA-13 (carrying on after a confirmation)
-
-- A task is one value (`Task`): its cancel signals and its deadline. A held
-  task can keep the time it has left and resume with it.
-- Stop already cancels holds and confirmed actions, so a resumed task is
-  stoppable without further work.
+A confirmed one reads "running now" until it ends, then holds what the tool
+returned, and the task carries on ([details](confirm-continue.md)). Stop ends
+it at any point; a new instruction ends it while it waits or after the action,
+but leaves a running action alone.
