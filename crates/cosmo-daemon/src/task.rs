@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cosmo_ipc::State;
@@ -71,32 +71,38 @@ impl Tasks {
 
     /// A task that sees every cut made from now on, with `limit` to finish.
     pub fn watch(&self, limit: Duration) -> Task {
-        let now = Instant::now();
         Task {
             replaced: self.replaced.subscribe(),
             stopped: self.stopped.subscribe(),
-            deadline: now
-                .checked_add(limit)
-                .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60)),
+            deadline: after(limit),
         }
     }
 
     /// Count `task` as in hand, showing `state`, until the guard drops.
-    pub fn begin(&self, task: &Task, state: State, replaceable: bool) -> Working<'_> {
+    pub fn begin(self: &Arc<Self>, task: &Task, state: State, replaceable: bool) -> Working {
         // A cut made before this point must count here too.
-        let _commit = self.commit();
-        let cut = match task.superseded() {
-            Some(Interruption::Stopped) => true,
-            Some(_) => replaceable,
-            None => false,
-        };
+        let commit = self.commit();
+        self.begin_committed(&commit, task, state, replaceable)
+    }
+
+    /// [`Tasks::begin`] for a caller that already holds [`Tasks::commit`].
+    pub fn begin_committed(
+        self: &Arc<Self>,
+        _commit: &MutexGuard<'_, ()>,
+        task: &Task,
+        state: State,
+        replaceable: bool,
+    ) -> Working {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.working.lock().unwrap().push(InHand {
             id,
-            state: (!cut).then_some(state),
+            state: shown(task, state, replaceable),
             replaceable,
         });
-        Working { tasks: self, id }
+        Working {
+            tasks: Arc::clone(self),
+            id,
+        }
     }
 
     pub fn working(&self) -> usize {
@@ -114,13 +120,42 @@ impl Tasks {
     }
 }
 
+/// `limit` from now, or far enough to never come.
+fn after(limit: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(limit)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
+}
+
+/// What a task in hand shows: nothing once it has been cut.
+fn shown(task: &Task, state: State, replaceable: bool) -> Option<State> {
+    let cut = match task.superseded() {
+        Some(Interruption::Stopped) => true,
+        Some(_) => replaceable,
+        None => false,
+    };
+    (!cut).then_some(state)
+}
+
 /// One task in hand (see [`Tasks::begin`]).
-pub(crate) struct Working<'a> {
-    tasks: &'a Tasks,
+pub(crate) struct Working {
+    tasks: Arc<Tasks>,
     id: u64,
 }
 
-impl Drop for Working<'_> {
+impl Working {
+    /// Move it on to `state`, keeping its place, so there is no moment with
+    /// nothing in hand between two stages. Call with [`Tasks::commit`] held.
+    pub fn set(&self, _commit: &MutexGuard<'_, ()>, task: &Task, state: State, replaceable: bool) {
+        let mut working = self.tasks.working.lock().unwrap();
+        if let Some(entry) = working.iter_mut().find(|t| t.id == self.id) {
+            entry.state = shown(task, state, replaceable);
+            entry.replaceable = replaceable;
+        }
+    }
+}
+
+impl Drop for Working {
     fn drop(&mut self) {
         self.tasks
             .working
@@ -138,6 +173,16 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    /// How long it still has.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Give it `limit` from now instead, keeping what it has seen cut.
+    pub fn set_limit(&mut self, limit: Duration) {
+        self.deadline = after(limit);
+    }
+
     /// Whether its deadline has passed.
     pub fn expired(&self) -> bool {
         Instant::now() >= self.deadline

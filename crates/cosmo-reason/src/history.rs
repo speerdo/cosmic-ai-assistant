@@ -45,8 +45,8 @@ pub(crate) fn held(token: &str) -> String {
 /// it ends, so a turn taken meanwhile doesn't run it again.
 pub fn confirmed_running(token: &str) -> String {
     format!(
-        "CONFIRMED by the user and running now (token {token}). Its outcome isn't known yet: \
-         don't run it again."
+        "The user said yes: running now (token {token}). Its outcome isn't known yet: don't \
+         run it again."
     )
 }
 
@@ -101,16 +101,19 @@ fn results_of(history: &[Value], at: usize) -> impl Iterator<Item = &Value> {
 }
 
 /// Close a task that was cut off. `before` is the history's length before the
-/// task began: if the task never got as far as recording the user's message,
-/// it is recorded here.
+/// turn began: if a new request never got as far as recording the user's
+/// message, it is recorded here. A task carrying on after a held call has no
+/// new message.
 pub fn close_interrupted(
     history: &mut Vec<Value>,
     before: usize,
-    user_text: &str,
+    user_text: Option<&str>,
     why: Interruption,
     running: bool,
 ) {
-    if history.len() <= before {
+    if let Some(user_text) = user_text
+        && history.len() <= before
+    {
         history.push(json!({"role": "user", "content": user_text}));
     }
     answer_calls(history, running);
@@ -187,7 +190,13 @@ mod tests {
             calls(&["a", "b", "c"]),
             tool_result("a", "done"),
         ];
-        close_interrupted(&mut h, 0, "do three things", Interruption::Stopped, true);
+        close_interrupted(
+            &mut h,
+            0,
+            Some("do three things"),
+            Interruption::Stopped,
+            true,
+        );
         assert_answered(&h);
         assert_eq!(h[2]["content"], "done");
         assert_eq!(h[3]["content"], UNKNOWN);
@@ -213,7 +222,7 @@ mod tests {
                 calls(&[id, id, id]),
                 tool_result(id, "ERROR: no"),
             ];
-            close_interrupted(&mut h, 0, "go", Interruption::Stopped, true);
+            close_interrupted(&mut h, 0, Some("go"), Interruption::Stopped, true);
             let results: Vec<&str> = h[4..7]
                 .iter()
                 .filter_map(|m| m["content"].as_str())
@@ -227,7 +236,7 @@ mod tests {
     #[test]
     fn nothing_started_means_nothing_unknown() {
         let mut h = vec![json!({"role": "user", "content": "go"}), calls(&["a"])];
-        close_interrupted(&mut h, 0, "go", Interruption::Replaced, false);
+        close_interrupted(&mut h, 0, Some("go"), Interruption::Replaced, false);
         assert_answered(&h);
         assert_eq!(h[2]["content"], NOT_RUN);
     }
@@ -235,7 +244,7 @@ mod tests {
     #[test]
     fn a_task_cut_before_it_began_still_records_the_request() {
         let mut h = vec![json!({"role": "assistant", "content": "earlier"})];
-        close_interrupted(&mut h, 1, "open files", Interruption::Stopped, false);
+        close_interrupted(&mut h, 1, Some("open files"), Interruption::Stopped, false);
         assert_eq!(h[1]["content"], "open files");
         assert_eq!(h[2]["content"], Interruption::Stopped.note());
     }
@@ -256,7 +265,7 @@ mod tests {
     #[test]
     fn a_repaired_history_translates_to_alternating_messages() {
         let mut h = vec![json!({"role": "user", "content": "go"}), calls(&["a", "b"])];
-        close_interrupted(&mut h, 0, "go", Interruption::Stopped, true);
+        close_interrupted(&mut h, 0, Some("go"), Interruption::Stopped, true);
         h.push(json!({"role": "user", "content": "something else"}));
         let body = crate::anthropic::request("m", "s", &h, &[], false);
         let messages = body["messages"].as_array().unwrap();

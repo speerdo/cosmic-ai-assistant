@@ -360,6 +360,10 @@ pub enum TurnResult {
         token: String,
         /// What the confirmed action reported.
         summary: String,
+        /// The task carries on: more events follow, ending in a reply, a new
+        /// hold or `Idle`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues: bool,
     },
     /// The turn was a whole-utterance confirm but no hold matched.
     ConfirmIgnored,
@@ -385,7 +389,14 @@ pub enum TurnResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfirmOutcome {
     /// Held action executed locally. No model round trip occurred.
-    Executed { token: String, summary: String },
+    Executed {
+        token: String,
+        summary: String,
+        /// The task carries on: more events follow, ending in a reply, a new
+        /// hold or `Idle`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues: bool,
+    },
     /// No pending hold with that token.
     Unknown,
     /// The hold was already resolved or rejected.

@@ -12,8 +12,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::signal::unix::{SignalKind, signal};
 
-use cosmo_ipc::{Command, DaemonMessage, Event, Request, Response, TurnResult, socket_path};
+use cosmo_ipc::{Command, DaemonMessage, Event, Request, Response, State, TurnResult, socket_path};
 
 mod setup;
 
@@ -278,30 +279,123 @@ async fn exchange(
             }
         },
     };
+    // `cosmo confirm` stays for what the task does next: the blank line says
+    // it can read an AI failure too, and Ctrl-C has something to take back.
+    let confirming = match &request.cmd {
+        Command::Confirm { token } => Some(token.clone()),
+        _ => None,
+    };
     let mut line = serde_json::to_string(&request)?;
     line.push('\n');
+    if confirming.is_some() {
+        line.insert(0, '\n');
+    }
     stream.write_all(line.as_bytes()).await?;
 
+    let mut interrupt = confirming
+        .as_ref()
+        .map(|_| signal(SignalKind::interrupt()))
+        .transpose()?;
+    let mut follow = Follow::default();
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let n = tokio::time::timeout(Duration::from_secs(120), read_line(&mut stream, &mut buf))
-            .await
-            .map_err(|_| "timed out waiting for the daemon")??;
-        if n == 0 {
-            return Err("daemon closed the connection".into());
-        }
-        let Some(message) = DaemonMessage::decode(&buf)? else {
+        let read = tokio::time::timeout(Duration::from_secs(120), read_line(&mut stream, &mut buf));
+        let n = tokio::select! {
+            n = read => n,
+            Some(()) = async { interrupt.as_mut()?.recv().await } => {
+                // Once the action has run, Ctrl-C only ends the printing.
+                if let Some(token) = confirming.filter(|_| !follow.ran) {
+                    let cancel = Command::Cancel { token };
+                    match cosmo_ipc::client::request(cancel).await {
+                        Ok(Response::Cancelled { ok: true, .. }) => {
+                            eprintln!("cancelled: it didn't run");
+                        }
+                        _ => eprintln!("not cancelled: it may already be running"),
+                    }
+                }
+                return Ok(130);
+            }
+        };
+        let n = match (n, follow.code) {
+            (Ok(Ok(n)), _) if n > 0 => n,
+            // The answer is in; only the printing ends here.
+            (_, Some(code)) => return Ok(code),
+            (Ok(Ok(_)), None) => return Err("daemon closed the connection".into()),
+            (Ok(Err(e)), None) => return Err(e.into()),
+            (Err(_), None) => return Err("timed out waiting for the daemon".into()),
+        };
+        let Some(message) = DaemonMessage::decode(&buf[..n])? else {
             continue;
         };
         match message {
-            DaemonMessage::Event { event } => print_event(&event),
+            DaemonMessage::Event { event } => {
+                print_event(&event);
+                follow.see(&event);
+            }
             // A structured error renders its message and exits 1 (general
             // error). Exit 2 is reserved for gate denials, which arrive as
             // turn results, not as `Response::Error`.
-            DaemonMessage::Response { response, .. } => return Ok(render(response)),
+            DaemonMessage::Response { response, .. } => {
+                let continues = carries_on(&response);
+                let code = render(response);
+                if !continues {
+                    return Ok(code);
+                }
+                follow.code = Some(code);
+            }
+        }
+        if let Some(code) = follow.code.filter(|_| follow.over) {
+            return Ok(code);
         }
     }
+}
+
+/// How far the task behind a confirmation has got, as the events show it.
+#[derive(Default)]
+struct Follow {
+    /// The confirmed action has run.
+    ran: bool,
+    /// What came after it has ended: a reply, another hold, a failure or
+    /// rest. It can all arrive before the answer to the confirmation does.
+    over: bool,
+    /// The exit code, once the answer says the task carries on.
+    code: Option<i32>,
+}
+
+impl Follow {
+    fn see(&mut self, event: &Event) {
+        match event {
+            Event::HoldResolved { executed: true, .. } => self.ran = true,
+            Event::Reply { .. }
+            | Event::Held { .. }
+            | Event::AiFailure { .. }
+            | Event::State { state: State::Idle }
+                if self.ran =>
+            {
+                self.over = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the daemon goes on with the task after this answer.
+fn carries_on(response: &Response) -> bool {
+    matches!(
+        response,
+        Response::Confirm {
+            outcome: cosmo_ipc::ConfirmOutcome::Executed {
+                continues: true,
+                ..
+            }
+        } | Response::Said {
+            result: TurnResult::ConfirmedLocally {
+                continues: true,
+                ..
+            }
+        }
+    )
 }
 
 fn print_event(event: &Event) {
@@ -323,7 +417,7 @@ fn print_event(event: &Event) {
             println!(
                 "[hold] {}",
                 if *executed {
-                    format!("executed: {summary}")
+                    format!("confirmed: {summary}")
                 } else {
                     "rejected".into()
                 }
@@ -513,7 +607,7 @@ fn render(response: Response) -> i32 {
                 }
                 0
             }
-            TurnResult::ConfirmedLocally { token, summary } => {
+            TurnResult::ConfirmedLocally { token, summary, .. } => {
                 println!("confirmed {token}: {summary}");
                 0
             }
@@ -539,7 +633,7 @@ fn render(response: Response) -> i32 {
             }
         },
         Response::Confirm { outcome } => match outcome {
-            cosmo_ipc::ConfirmOutcome::Executed { token, summary } => {
+            cosmo_ipc::ConfirmOutcome::Executed { token, summary, .. } => {
                 println!("confirmed {token}: {summary}");
                 0
             }
@@ -1056,4 +1150,54 @@ fn read_line_echo_disabled() -> std::io::Result<String> {
         stdin.lock().read_line(&mut line)?;
     }
     Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolved(executed: bool) -> Event {
+        Event::HoldResolved {
+            token: "38e1b3fb".into(),
+            executed,
+            summary: "ok".into(),
+        }
+    }
+
+    fn reply() -> Event {
+        Event::Reply {
+            text: "Done.".into(),
+        }
+    }
+
+    /// What ends the printing after a confirmation: only what comes after the
+    /// action, since another task's reply isn't this one's.
+    #[test]
+    fn printing_follows_the_task_until_it_rests() {
+        for end in [
+            reply(),
+            Event::Held {
+                token: "t2".into(),
+                action: "click".into(),
+            },
+            Event::AiFailure {
+                reason: "no".into(),
+            },
+            Event::State { state: State::Idle },
+        ] {
+            let mut follow = Follow::default();
+            follow.see(&end);
+            assert!(!follow.over, "before the action ran: {end:?}");
+            follow.see(&resolved(false));
+            follow.see(&end);
+            assert!(!follow.over, "nothing ran: {end:?}");
+            follow.see(&resolved(true));
+            follow.see(&Event::State {
+                state: State::Thinking,
+            });
+            assert!(follow.ran && !follow.over);
+            follow.see(&end);
+            assert!(follow.over, "{end:?}");
+        }
+    }
 }

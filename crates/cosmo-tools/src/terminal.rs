@@ -17,6 +17,17 @@ use tokio::time::timeout;
 use crate::{ToolError, ToolOutput};
 
 /// One tmux session owned by cosmo (config `tmux_session`).
+/// What Cosmo's pane holds at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pane {
+    pub id: String,
+    /// The program in the foreground.
+    pub command: String,
+    pub directory: String,
+    /// The line the cursor is on: the prompt, with anything typed at it.
+    pub cursor_line: String,
+}
+
 pub struct Terminal {
     session: String,
     call_timeout: Duration,
@@ -41,6 +52,62 @@ impl Terminal {
         cmd.arg("-S").arg("cosmo");
         cmd.args(args);
         cmd
+    }
+
+    /// The pane as it is now; `None` before its session exists.
+    pub async fn pane(&self) -> Result<Option<Pane>, ToolError> {
+        if !self.ask(&["has-session", "-t", &self.session]).await?.0 {
+            return Ok(None);
+        }
+        let (ok, about) = self
+            .ask(&[
+                "display-message",
+                "-p",
+                "-t",
+                &self.session,
+                "#{pane_id}\n#{pane_current_command}\n#{pane_current_path}\n#{cursor_y}",
+            ])
+            .await?;
+        let lines: Vec<&str> = about.lines().collect();
+        let [id, command, directory, row] = lines[..] else {
+            return Err(unreadable());
+        };
+        let (read, cursor_line) = self
+            .ask(&[
+                "capture-pane",
+                "-p",
+                "-t",
+                &self.session,
+                "-S",
+                row,
+                "-E",
+                row,
+            ])
+            .await?;
+        if !ok || !read {
+            return Err(unreadable());
+        }
+        Ok(Some(Pane {
+            id: id.to_owned(),
+            command: command.to_owned(),
+            directory: directory.to_owned(),
+            cursor_line: cursor_line.trim_end().to_owned(),
+        }))
+    }
+
+    /// One short tmux query: whether it succeeded, and what it printed.
+    async fn ask(&self, args: &[&str]) -> Result<(bool, String), ToolError> {
+        let out = timeout(
+            Duration::from_secs(2),
+            self.tmux(args).kill_on_drop(true).output(),
+        )
+        .await
+        .map_err(|_| unreadable())?
+        .map_err(|_| unreadable())?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
     }
 
     /// Does the pane run a command (i.e. not back at the shell)?
@@ -160,6 +227,10 @@ impl Terminal {
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
+}
+
+fn unreadable() -> ToolError {
+    ToolError::Failed("run_in_terminal".into(), "can't read the terminal".into())
 }
 
 /// The shell-reappearing done signal: a busy pane shows the running command

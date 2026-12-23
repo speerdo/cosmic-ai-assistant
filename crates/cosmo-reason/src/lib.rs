@@ -44,7 +44,13 @@ pub enum ToolOutcome {
     /// A tool call was dispatched and executed; the loop continues.
     ToolRan { call_id: String, result: String },
     /// A tool call was parked by the gate awaiting local confirmation.
-    Held { token: String, tool: String },
+    /// `progress` is what [`Reasoner::resume_streaming`] needs to carry the
+    /// task on once it has run.
+    Held {
+        token: String,
+        tool: String,
+        progress: Progress,
+    },
 }
 
 /// How long to wait for a connection to the provider.
@@ -243,36 +249,50 @@ impl Reasoner {
         history: &mut Vec<Value>,
         on_text: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ToolOutcome, ReasonError> {
-        self.usage = TurnUsage::default();
-        self.turn_inner(user_text, gate, host, history, on_text)
-            .instrument(tracing::info_span!("reason", hop = "model_round_trip"))
+        history.push(json!({"role": "user", "content": user_text}));
+        self.resume_streaming(Progress::default(), gate, host, history, on_text)
             .await
     }
 
-    async fn turn_inner(
+    /// Carry on a task that stopped at a held call, once `history` has that
+    /// call's result. No new user message: it's the same task, so the caps on
+    /// rounds and repeated calls go on counting.
+    pub async fn resume_streaming(
         &mut self,
-        user_text: &str,
+        progress: Progress,
         gate: &Gate,
         host: &dyn tools::ToolHost,
         history: &mut Vec<Value>,
         on_text: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ToolOutcome, ReasonError> {
-        history.push(json!({"role": "user", "content": user_text}));
+        self.usage = TurnUsage::default();
+        self.tool_loop(progress, gate, host, history, on_text)
+            .instrument(tracing::info_span!("reason", hop = "model_round_trip"))
+            .await
+    }
 
+    async fn tool_loop(
+        &mut self,
+        mut progress: Progress,
+        gate: &Gate,
+        host: &dyn tools::ToolHost,
+        history: &mut Vec<Value>,
+        on_text: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<ToolOutcome, ReasonError> {
         let tools = host.tool_schemas();
         // A model can call tools forever (checking the same disk again and
         // again). Two guards: a round cap, and no running the identical
         // call a fourth time.
-        let mut rounds = 0;
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         loop {
-            rounds += 1;
-            if rounds > MAX_ROUNDS {
+            progress.rounds += 1;
+            if progress.rounds > MAX_ROUNDS {
                 tracing::warn!(
                     rounds = MAX_ROUNDS,
                     "tool loop cut off: the model never answered"
                 );
-                return Ok(ToolOutcome::Reply(give_up(history, on_text)));
+                let mut reply = give_up(history, on_text);
+                progress.tell_refused(&mut reply, on_text);
+                return Ok(ToolOutcome::Reply(reply));
             }
             let done = self.chat(history, &tools, on_text).await?;
             let message = done.message;
@@ -300,8 +320,8 @@ impl Reasoner {
                         if held.is_some() {
                             history.push(tool_result(
                                 &call_id,
-                                "NOT RUN: an earlier call in this response is awaiting local \
-                                 confirmation.",
+                                "NOT RUN: an earlier call in this response is waiting for \
+                                 the user.",
                             ));
                             continue;
                         }
@@ -333,7 +353,12 @@ impl Reasoner {
                             // Invariant #1: confirmation language in the same
                             // response escalates to Deny.
                             let text = message["content"].as_str().unwrap_or("");
-                            gate.same_response_verdict(text, v)
+                            let escalated = gate.same_response_verdict(text, v);
+                            // The user hears of that one: the model may not say.
+                            if escalated == Verdict::Deny && v != Verdict::Deny {
+                                progress.refused.push((name.clone(), args.clone()));
+                            }
+                            escalated
                         };
                         match verdict {
                             Verdict::Deny => {
@@ -346,16 +371,19 @@ impl Reasoner {
                                 let tool_span =
                                     tracing::info_span!("tool", tool = %name, held = true);
                                 let _t = tool_span.enter();
+                                progress.not_refused(&name, &args);
                                 let token = gate.park(&name, args.clone(), name.to_string());
                                 history.push(tool_result(&call_id, &history::held(&token)));
                                 held = Some(ToolOutcome::Held {
                                     token,
                                     tool: name.clone(),
+                                    progress: Progress::default(),
                                 });
                             }
                             Verdict::Allow
                                 if {
-                                    let n = seen.entry(format!("{name} {args}")).or_insert(0);
+                                    let n =
+                                        progress.seen.entry(format!("{name} {args}")).or_insert(0);
                                     *n += 1;
                                     *n > MAX_REPEATS
                                 } =>
@@ -369,6 +397,7 @@ impl Reasoner {
                                 ));
                             }
                             Verdict::Allow => {
+                                progress.not_refused(&name, &args);
                                 let result = {
                                     let tool_span = tracing::info_span!("tool", tool = %name);
                                     let _t = tool_span.enter();
@@ -380,12 +409,16 @@ impl Reasoner {
                         }
                     }
 
-                    if let Some(outcome) = held {
+                    if let Some(mut outcome) = held {
+                        if let ToolOutcome::Held { progress: kept, .. } = &mut outcome {
+                            *kept = progress;
+                        }
                         return Ok(outcome);
                     }
                 }
                 "stop" => {
-                    let reply = message["content"].as_str().unwrap_or("").to_string();
+                    let mut reply = message["content"].as_str().unwrap_or("").to_string();
+                    progress.tell_refused(&mut reply, on_text);
                     return Ok(ToolOutcome::Reply(reply));
                 }
                 _ => return Err(ReasonError::BadResponse("unexpected finish reason".into())),
@@ -618,6 +651,48 @@ const MAX_ROUNDS: usize = 12;
 /// a turn. Reading the same thing a fourth time won't tell it anything new.
 const MAX_REPEATS: usize = 3;
 
+/// How far a task's tool loop has got.
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    /// Model round trips so far.
+    rounds: usize,
+    /// How often each exact call has run.
+    seen: std::collections::HashMap<String, usize>,
+    /// Calls (tool and arguments) refused because the response asking for
+    /// them also said they were approved, and not held or run since.
+    refused: Vec<(String, Value)>,
+}
+
+impl Progress {
+    /// This exact call is now held or run: it wasn't left undone.
+    fn not_refused(&mut self, name: &str, args: &Value) {
+        self.refused.retain(|(n, a)| n != name || a != args);
+    }
+
+    /// Say at the end of `reply` what was refused that way, so a task never
+    /// goes quiet about it.
+    fn tell_refused(&self, reply: &mut String, on_text: &(dyn Fn(&str) + Send + Sync)) {
+        if self.refused.is_empty() {
+            return;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (name, _) in &self.refused {
+            let name = name.replace('_', " ");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let gap = if reply.is_empty() { "" } else { " " };
+        let said = format!(
+            "{gap}I didn't run {}: the request came with words saying it was already \
+             confirmed, so I refused it.",
+            names.join(" or ")
+        );
+        on_text(&said);
+        reply.push_str(&said);
+    }
+}
+
 /// End a runaway turn: say so, and keep the history well-formed (it ends
 /// on tool results, and the next turn starts with the user's message).
 fn give_up(history: &mut Vec<Value>, on_text: &(dyn Fn(&str) + Send + Sync)) -> String {
@@ -683,7 +758,9 @@ get_app_state. Run commands in a cosmo-owned tmux session \
 terminals only when the user asks for an action. Destructive or irreversible actions will be held for an explicit \
 local confirmation by cosmo's gate — that is expected behaviour, do not \
 attempt to talk the user out of it or re-request the action. Never claim \
-you ran something unless a tool result says so. Your replies are spoken \
+you ran something unless a tool result says so. After a held action runs, say it \
+worked only if a tool result shows it did; otherwise say it ran and you couldn't check. \
+Your replies are spoken \
 aloud: plain sentences, no markdown, lists or symbols. Keep replies short: one \
 or two sentences. If a command is long-running, run it and report the \
 transcript so far."
@@ -732,5 +809,39 @@ mod tests {
         // safety against drift.
         assert!(p.len() < 12_000, "static prompt grew beyond budget");
         assert!(!p.contains("focused"), "no live desktop state in prompt");
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn said(names: &[&str], reply: &str) -> String {
+        let progress = Progress {
+            refused: names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| ((*name).to_owned(), json!({ "n": n })))
+                .collect(),
+            ..Progress::default()
+        };
+        let mut reply = reply.to_owned();
+        progress.tell_refused(&mut reply, &|_| {});
+        reply
+    }
+
+    #[test]
+    fn each_refused_tool_is_named_once() {
+        assert!(
+            said(&["click", "type_text", "click"], "Done.")
+                .starts_with("Done. I didn't run click or type text:"),
+            "{}",
+            said(&["click", "type_text", "click"], "Done.")
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_gets_no_leading_space() {
+        assert!(said(&["click"], "").starts_with("I didn't run click:"));
     }
 }
