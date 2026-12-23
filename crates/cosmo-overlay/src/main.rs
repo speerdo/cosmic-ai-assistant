@@ -11,6 +11,7 @@
 //! something visible changed (`view::apply_burst`); iced then coalesces
 //! redraws onto the compositor's frame callbacks.
 
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedOutput, SctkLayerSurfaceSettings,
 };
@@ -22,7 +23,7 @@ use cosmic::iced::{Alignment, Length, Subscription, window};
 use cosmic::widget::{self, button, container, text};
 use cosmic::{Element, Task};
 use cosmo_ipc::State;
-use cosmo_overlay::view::{View, WAVE_POINTS, apply_burst};
+use cosmo_overlay::view::{View, WAVE_POINTS, apply_burst, shown_details};
 use libcosmic as cosmic;
 
 const WIDTH: u32 = 560;
@@ -313,7 +314,7 @@ fn card(v: &View) -> Element<'_, Message> {
     if !detail.is_empty() {
         column = column.push(text::body(detail).width(Length::Fill));
     }
-    for hold in &v.holds {
+    for (hold, details) in v.holds.iter().zip(shown_details(&v.holds)) {
         column = column.push(
             Row::new()
                 .spacing(8)
@@ -322,6 +323,15 @@ fn card(v: &View) -> Element<'_, Message> {
                 .push(button::suggested("Confirm").on_press(Message::Confirm(hold.token.clone())))
                 .push(button::standard("Cancel").on_press(Message::Cancel(hold.token.clone()))),
         );
+        if let Some(details) = details {
+            // Plain text, broken inside a word if it has to be: a long path
+            // with no spaces must not run off the card.
+            column = column.push(
+                text::monotext(details)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
     }
     container(column)
         .padding(16)

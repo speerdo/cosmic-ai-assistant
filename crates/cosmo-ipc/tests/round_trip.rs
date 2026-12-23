@@ -28,6 +28,7 @@ fn hold() -> PendingHold {
     PendingHold {
         token: "38e1b3fb".into(),
         action: "run_in_terminal".into(),
+        details: Some(HoldDetails("Run in the terminal: rm build.log".into())),
         parked_at_ms: 1_789_133_093_220,
     }
 }
@@ -68,6 +69,7 @@ fn every_response_variant_round_trips() {
         },
         Response::Said {
             result: TurnResult::ConfirmedLocally {
+                details: Some(HoldDetails("Press: Enter".into())),
                 token: "38e1b3fb".into(),
                 summary: "ok".into(),
             },
@@ -92,6 +94,7 @@ fn every_response_variant_round_trips() {
         // The variant that regressed: a tagged enum inside a tagged enum.
         Response::Confirm {
             outcome: ConfirmOutcome::Executed {
+                details: Some(HoldDetails("Press: Enter".into())),
                 token: "38e1b3fb".into(),
                 summary: "installed".into(),
             },
@@ -196,6 +199,7 @@ fn daemon_messages_round_trip() {
             id: 7,
             response: Response::Confirm {
                 outcome: ConfirmOutcome::Executed {
+                    details: Some(HoldDetails("Press: Enter".into())),
                     token: "38e1b3fb".into(),
                     summary: "installed".into(),
                 },
@@ -213,6 +217,7 @@ fn daemon_messages_round_trip() {
         },
         DaemonMessage::Event {
             event: Event::Held {
+                details: Some(HoldDetails("Press: Enter".into())),
                 token: "38e1b3fb".into(),
                 action: "run_in_terminal".into(),
             },
@@ -352,4 +357,112 @@ fn a_client_from_before_commit_reads_a_new_status() {
     let OldResponse::Status(old) = serde_json::from_str(&new).unwrap();
     assert_eq!(old.version, "0.1.0");
     assert_eq!(old.pending_holds.len(), 1);
+}
+
+/// Every message that gained `details`, as a daemon from before it wrote
+/// them: a new client reads them, and has nothing to show.
+#[test]
+fn a_new_client_reads_messages_from_before_hold_details() {
+    let status = r#"{"type":"status","state":"waiting","paused":false,"version":"0.1.0",
+        "pending_holds":[{"token":"38e1b3fb","action":"click","parked_at_ms":1}]}"#;
+    let Response::Status(status) = serde_json::from_str(status).unwrap() else {
+        panic!("not a status");
+    };
+    assert_eq!(status.pending_holds[0].details, None);
+    let held = r#"{"type":"held","token":"38e1b3fb","action":"click"}"#;
+    assert!(matches!(
+        serde_json::from_str(held).unwrap(),
+        Event::Held { details: None, .. }
+    ));
+    let confirmed = r#"{"type":"executed","token":"38e1b3fb","summary":"done"}"#;
+    assert!(matches!(
+        serde_json::from_str(confirmed).unwrap(),
+        ConfirmOutcome::Executed { details: None, .. }
+    ));
+    let said = r#"{"type":"confirmed_locally","token":"38e1b3fb","summary":"done"}"#;
+    assert!(matches!(
+        serde_json::from_str(said).unwrap(),
+        TurnResult::ConfirmedLocally { details: None, .. }
+    ));
+}
+
+/// The other direction: a client from before `details` reads the new ones.
+#[test]
+fn a_client_from_before_hold_details_reads_new_messages() {
+    #[derive(serde::Deserialize)]
+    struct OldHold {
+        token: String,
+        action: String,
+        parked_at_ms: u64,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old {
+        Held { token: String, action: String },
+        Executed { token: String, summary: String },
+        ConfirmedLocally { token: String, summary: String },
+    }
+    let details = Some(HoldDetails("Press: Enter".into()));
+    let old: OldHold = serde_json::from_str(&serde_json::to_string(&hold()).unwrap()).unwrap();
+    assert_eq!(
+        (old.token.as_str(), old.action.as_str()),
+        ("38e1b3fb", "run_in_terminal")
+    );
+    assert!(old.parked_at_ms > 0);
+    for new in [
+        serde_json::to_string(&Event::Held {
+            token: "t".into(),
+            action: "a".into(),
+            details: details.clone(),
+        }),
+        serde_json::to_string(&ConfirmOutcome::Executed {
+            token: "t".into(),
+            summary: "a".into(),
+            details: details.clone(),
+        }),
+        serde_json::to_string(&TurnResult::ConfirmedLocally {
+            token: "t".into(),
+            summary: "a".into(),
+            details,
+        }),
+    ] {
+        let (Old::Held {
+            token,
+            action: text,
+        }
+        | Old::Executed {
+            token,
+            summary: text,
+        }
+        | Old::ConfirmedLocally {
+            token,
+            summary: text,
+        }) = serde_json::from_str(&new.unwrap()).unwrap();
+        assert_eq!((token.as_str(), text.as_str()), ("t", "a"));
+    }
+}
+
+/// A result or event that reaches a log carries the length, not the text.
+#[test]
+fn debug_output_never_shows_hold_details() {
+    let secret = "made-up-token-123";
+    let details = Some(HoldDetails(format!("Run in the terminal: demo {secret}")));
+    let held = PendingHold {
+        details: details.clone(),
+        ..hold()
+    };
+    let logged = format!(
+        "{:?} {:?}",
+        TurnResult::Completed {
+            reply: "held".into(),
+            held: vec![held],
+        },
+        Event::Held {
+            token: "t".into(),
+            action: "run_in_terminal".into(),
+            details,
+        }
+    );
+    assert!(!logged.contains(secret), "{logged}");
+    assert!(logged.contains("HoldDetails(43 characters)"), "{logged}");
 }

@@ -309,12 +309,50 @@ pub struct VoiceInfo {
     pub gender: Option<String>,
 }
 
+/// What a held call will do, spelled out by the daemon from the arguments that
+/// will run, on one line, with anything that could disguise it already
+/// escaped. It stays on this computer: `Debug` shows only its length, so it
+/// can't reach a log inside a result or an event.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HoldDetails(pub String);
+
+impl HoldDetails {
+    /// The text in about `max` characters, for a card or a notification. A
+    /// longer one loses its middle, on a line of its own that says how much
+    /// and where the rest is: the end of a command matters as much as its
+    /// start. The details hold no line breaks, so that line can't be faked.
+    pub fn fit(&self, max: usize) -> String {
+        let total = self.0.chars().count();
+        if total <= max {
+            return self.0.clone();
+        }
+        let head = max * 2 / 3;
+        let tail = max - head;
+        let start: String = self.0.chars().take(head).collect();
+        let end: String = self.0.chars().skip(total - tail).collect();
+        format!(
+            "{start}\n[… {} characters not shown: `cosmo status` shows all …]\n{end}",
+            total - max
+        )
+    }
+}
+
+impl std::fmt::Debug for HoldDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HoldDetails({} characters)", self.0.chars().count())
+    }
+}
+
 /// One entry of the pending-hold list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingHold {
     pub token: String,
     /// Human-readable description of the parked action.
     pub action: String,
+    /// What it will do. `None` from a daemon too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<HoldDetails>,
     /// Unix millis when it was parked.
     pub parked_at_ms: u64,
 }
@@ -351,6 +389,9 @@ pub enum TurnResult {
         token: String,
         /// What the confirmed action reported.
         summary: String,
+        /// What ran. `None` from a daemon too old to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
     },
     /// The turn was a whole-utterance confirm but no hold matched.
     ConfirmIgnored,
@@ -373,7 +414,13 @@ pub enum TurnResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfirmOutcome {
     /// Held action executed locally. No model round trip occurred.
-    Executed { token: String, summary: String },
+    Executed {
+        token: String,
+        summary: String,
+        /// What ran. `None` from a daemon too old to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
+    },
     /// No pending hold with that token.
     Unknown,
     /// The hold was already resolved or rejected.
@@ -422,7 +469,12 @@ pub enum Event {
         summary: String,
     },
     /// A gated call was parked awaiting local confirmation.
-    Held { token: String, action: String },
+    Held {
+        token: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<HoldDetails>,
+    },
     /// A parked hold was resolved (confirmed → executed, or rejected).
     HoldResolved {
         token: String,

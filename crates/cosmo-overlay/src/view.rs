@@ -6,7 +6,7 @@
 //! nothing on screen costs no frame, and the surface redraws at most once
 //! per burst.
 
-use cosmo_ipc::{Event, State};
+use cosmo_ipc::{Event, HoldDetails, State};
 
 /// How many level readings the waveform shows (newest last).
 pub const WAVE_POINTS: usize = 48;
@@ -17,6 +17,23 @@ pub struct Hold {
     pub token: String,
     /// In plain words.
     pub action: String,
+    /// What will run, spelled out by the daemon.
+    pub details: Option<HoldDetails>,
+}
+
+/// The characters of detail a card has room for, shared between the holds on
+/// it, and the least any one of them gets.
+const DETAIL_ROOM: usize = 600;
+const DETAIL_LEAST: usize = 150;
+
+/// What the card shows of each hold's details. A part that doesn't fit is
+/// counted, not dropped quietly ([`HoldDetails::fit`]).
+pub fn shown_details(holds: &[Hold]) -> Vec<Option<String>> {
+    let room = (DETAIL_ROOM / holds.len().max(1)).max(DETAIL_LEAST);
+    holds
+        .iter()
+        .map(|h| h.details.as_ref().map(|d| d.fit(room)))
+        .collect()
 }
 
 /// Everything the overlay draws.
@@ -111,11 +128,16 @@ impl View {
                 self.action = Some(plain_words(tool, args));
             }
             Event::ToolFinished { .. } => {}
-            Event::Held { token, action } => {
+            Event::Held {
+                token,
+                action,
+                details,
+            } => {
                 if !self.holds.iter().any(|h| &h.token == token) {
                     self.holds.push(Hold {
                         token: token.clone(),
                         action: plain_words(action, ""),
+                        details: details.clone(),
                     });
                 }
             }
@@ -163,6 +185,7 @@ impl View {
                 self.holds.push(Hold {
                     token: p.token.clone(),
                     action: p.action.clone(),
+                    details: p.details.clone(),
                 });
             }
         }
@@ -363,6 +386,7 @@ mod tests {
         v.apply(&Event::Held {
             token: "38e1b3fb".into(),
             action: "run_in_terminal".into(),
+            details: None,
         });
         v.apply(&state(State::Idle));
         assert!(v.visible(), "a pending confirm keeps the overlay up");
@@ -370,7 +394,8 @@ mod tests {
             v.holds,
             [Hold {
                 token: "38e1b3fb".into(),
-                action: "Running a command".into()
+                action: "Running a command".into(),
+                details: None,
             }]
         );
         assert!(v.apply(&Event::HoldResolved {
@@ -379,6 +404,44 @@ mod tests {
             summary: "ok".into(),
         }));
         assert!(!v.visible());
+    }
+
+    /// The card shows the daemon's details, heard as an event or read from
+    /// its status, and says when it can't show all of them.
+    #[test]
+    fn a_hold_shows_what_will_run_and_says_what_it_leaves_out() {
+        let long = format!(
+            "Run in the terminal: echo {} && rm notes.txt",
+            "a".repeat(2000)
+        );
+        let mut v = connected();
+        v.apply(&Event::Held {
+            token: "t1".into(),
+            action: "run_in_terminal".into(),
+            details: Some(HoldDetails(long.clone())),
+        });
+        let shown = shown_details(&v.holds).remove(0).unwrap();
+        assert!(
+            shown.starts_with("Run in the terminal: echo aaa"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("aaa && rm notes.txt"), "{shown}");
+        let left_out = long.chars().count() - DETAIL_ROOM;
+        assert!(
+            shown.contains(&format!(
+                "\n[… {left_out} characters not shown: `cosmo status` shows all …]\n"
+            )),
+            "{shown}"
+        );
+
+        let mut missed = connected();
+        let mut snapshot = status(State::Waiting, &["t2"]);
+        snapshot.pending_holds[0].details = Some(HoldDetails("Press: Enter".into()));
+        missed.reconcile(&snapshot);
+        assert_eq!(
+            shown_details(&missed.holds),
+            [Some("Press: Enter".to_owned())]
+        );
     }
 
     #[test]
@@ -499,6 +562,7 @@ mod tests {
                 .map(|t| cosmo_ipc::PendingHold {
                     token: (*t).into(),
                     action: "run a command".into(),
+                    details: None,
                     parked_at_ms: 0,
                 })
                 .collect(),
@@ -517,6 +581,7 @@ mod tests {
         v.apply(&Event::Held {
             token: "t1".into(),
             action: "click".into(),
+            details: None,
         });
         assert!(v.visible());
         assert!(v.reconcile(&status(State::Idle, &[])));
