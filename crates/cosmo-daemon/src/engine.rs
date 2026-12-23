@@ -942,6 +942,8 @@ impl Engine {
             state: self.state(),
             paused: self.paused.load(Ordering::SeqCst),
             version: self.version.to_owned(),
+            // Set by build.rs; absent in a build without git.
+            commit: option_env!("COSMO_BUILD_COMMIT").map(str::to_owned),
             pending_holds: self
                 .gate
                 .pending()

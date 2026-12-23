@@ -13,14 +13,26 @@ Every improvement to [`computer-use-linux`](https://github.com/agent-sh/computer
 **From a package.** There is no download page yet, so build the Pop!_OS / Ubuntu `.deb`s from a checkout (`cargo-about` and `scripts/fetch-native` are needed once, see [`packaging/`](packaging/README.md)), then install them:
 
 ```sh
-packaging/build-deb         # writes packaging/out/*.deb
-sudo apt install ./packaging/out/cosmo_0.1.0-1_amd64.deb ./packaging/out/cosmo-applet_0.1.0-1_amd64.deb
+packaging/build-deb         # writes to packaging/out/; cosmo.deb there is always the newest build
+sudo apt install ./packaging/out/cosmo.deb ./packaging/out/cosmo-applet.deb
 cosmo setup                 # once: about you (name, home town for the weather, units),
                             # the local models (~1.6 GB), and a reasoning provider
 npm install -g @agent-sh/computer-use-linux@0.5.0   # the "hands" (desktop control)
 cosmo auth-login --provider openrouter   # sign in with your browser (or any provider below, with a key)
 cosmo doctor                # what works, what doesn't, and the fix for each
 ```
+
+To update, `git pull`, build and install with the same first two commands, then restart the daemon, because installing doesn't:
+
+```sh
+systemctl --user daemon-reload && systemctl --user restart cosmo
+cosmo status                # `commit` is what the running daemon was built from; compare `git rev-parse HEAD`
+```
+
+The overlay and the applet switch to the new version at your next login.
+
+- **`DOWNGRADING`:** `apt` can show this when you go back to `main` from a branch build, or from a build with uncommitted changes. That's expected, so answer `y`.
+- **Building without git** (from a source tarball): the version is always `0.1.0-1`, so an update needs `sudo apt install --reinstall` with the same two files.
 
 Fedora has an `.rpm` spec for COPR in the same folder, which hasn't been built yet.
 

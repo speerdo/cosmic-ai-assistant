@@ -2,7 +2,8 @@
 # Build cosmo's .deb packages for Pop!_OS / Ubuntu (phase-8 §8.3).
 #
 #   packaging/build-deb              # release build, then package
-#   packaging/build-deb --no-build   # package what target/release has
+#   packaging/build-deb --no-build   # package what target/release has: only
+#                                    # a clean build of a clean checkout
 #
 # Writes to packaging/out/:
 #   cosmo_<ver>_amd64.deb         cosmod, cosmo, cosmo-overlay, the user unit
@@ -13,6 +14,12 @@
 #                                 (it links two GPL cosmic-panel crates; its
 #                                 own source stays MIT). THIRD_PARTY.md.
 #
+# <ver> is 0.1.0+git<commit count>.<short sha>-1, so apt sees a later commit as
+# an upgrade; with uncommitted changes, .dirty<time> is added. Without git it's
+# plain 0.1.0-1, and an update needs apt's --reinstall. out/cosmo.deb and
+# out/cosmo-applet.deb link to the newest build; older packages stay beside
+# them.
+#
 # Models are never packaged: `cosmo models fetch` gets them per user.
 # Needs: dpkg-dev, cargo-about, and scripts/fetch-native run once.
 set -euo pipefail
@@ -22,9 +29,7 @@ PKG="$ROOT/packaging"
 OUT="$PKG/out"
 REL="$ROOT/target/release"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
-DEB_VERSION="${VERSION}-1"
 ARCH="$(dpkg --print-architecture)"
-COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 REPO="https://github.com/speerdo/cosmic-ai-assistant"
 MAINTAINER="$(git -C "$ROOT" config user.name 2>/dev/null || echo cosmo) <$(git -C "$ROOT" config user.email 2>/dev/null || echo root@localhost)>"
 
@@ -32,17 +37,53 @@ build=1
 case "${1:-}" in
     --no-build) build=0 ;;
     "") ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
 for tool in dpkg-deb dpkg-shlibdeps; do
     command -v "$tool" >/dev/null || { echo "$tool is required (apt install dpkg-dev)" >&2; exit 1; }
 done
 
+# The commit, if this is cosmo's own checkout and not a tarball unpacked
+# inside some other repository, or a repository with no commits yet.
+COMMIT=unknown
+dirty=0
+if top="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" \
+    && [[ "$(realpath "$top")" == "$(realpath "$ROOT")" ]] \
+    && head="$(git -C "$ROOT" rev-parse --quiet --verify HEAD)"; then
+    COMMIT="$head"
+    VERSION+="+git$(git -C "$ROOT" rev-list --count HEAD).$(git -C "$ROOT" rev-parse --short HEAD)"
+    if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+        # The time, so each dirty build upgrades the one before it.
+        VERSION+=".dirty$(date -u +%Y%m%d%H%M%S)"
+        dirty=1
+    fi
+    if [[ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" == true ]]; then
+        echo "warning: shallow clone, so the commit count in $VERSION is too low and apt may" >&2
+        echo "  see this build as a downgrade; 'git fetch --unshallow' fixes it" >&2
+    fi
+else
+    echo "warning: no git commit found, so the version stays $VERSION-1; to install this over" >&2
+    echo "  another $VERSION-1, use 'sudo apt install --reinstall'" >&2
+fi
+DEB_VERSION="${VERSION}-1"
+
 if (( build )); then
     [[ -d "$ROOT/.native" ]] || { echo "run scripts/fetch-native first" >&2; exit 1; }
     (cd "$ROOT" && cargo build --release --locked -p cosmo-daemon --features ears --bin cosmod \
         && cargo build --release --locked -p cosmo-cli -p cosmo-overlay -p cosmo-applet)
+fi
+# cosmod carries its commit (crates/cosmo-daemon/build.rs), so an old build
+# can't be packaged under this commit's version. The other three binaries
+# carry nothing to check.
+if [[ "$COMMIT" != unknown ]] && ! grep -aqF "$COMMIT" "$REL/cosmod"; then
+    echo "target/release/cosmod isn't a build of $COMMIT; run without --no-build" >&2
+    exit 1
+fi
+# Nor can anyone tell whether a dirty build matches the checkout.
+if (( ! build )) && { (( dirty )) || { [[ "$COMMIT" != unknown ]] && grep -aqF "$COMMIT-dirty" "$REL/cosmod"; }; }; then
+    echo "--no-build needs a clean checkout and a cosmod built from one; run without --no-build" >&2
+    exit 1
 fi
 "$PKG/check-deps" "$REL"
 "$PKG/gen-licenses" "$OUT/licenses"
@@ -189,4 +230,9 @@ EOF
 dpkg-deb --root-owner-group -Zxz --build "$S" "$OUT/cosmo-applet_${DEB_VERSION}_${ARCH}.deb"
 
 rm -rf "$OUT/stage"
-ls -la "$OUT"/*.deb
+# Fixed names for the newest build, so an install command never has to guess
+# between it and older packages in out/.
+for p in cosmo cosmo-applet; do
+    ln -sfn "${p}_${DEB_VERSION}_${ARCH}.deb" "$OUT/$p.deb"
+    ls -la "$OUT/${p}_${DEB_VERSION}_${ARCH}.deb"
+done

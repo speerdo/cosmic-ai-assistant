@@ -92,7 +92,7 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    /// Daemon status: state, pending holds, version.
+    /// Daemon status: state, pending holds, version, commit.
     Status,
     /// Full readiness report (daemon-side view).
     Doctor,
@@ -304,6 +304,11 @@ pub struct StatusInfo {
     pub state: State,
     pub paused: bool,
     pub version: String,
+    /// The commit the *daemon* was built from (`-dirty` appended when its
+    /// sources had uncommitted changes). `None` from a build without git, or
+    /// from a daemon too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub pending_holds: Vec<PendingHold>,
 }
 
