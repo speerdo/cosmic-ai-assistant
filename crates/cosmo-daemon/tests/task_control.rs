@@ -159,8 +159,26 @@ fn reboot() -> (&'static str, Value) {
 
 // --- the fake tools, actuator and sink ---
 
+/// Something a fake does in the middle of a call.
+#[derive(Default)]
+struct Hook(Mutex<Option<Box<dyn FnMut() + Send>>>);
+
+impl Hook {
+    fn set(&self, f: impl FnMut() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn run(&self) {
+        if let Some(f) = self.0.lock().unwrap().as_mut() {
+            f();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tools {
+    /// Run inside a call to `hooked`, which then returns at once.
+    hook: Hook,
     /// Calls that started, by tool name.
     ran: Mutex<Vec<String>>,
     /// Calls to these tools never return.
@@ -191,7 +209,7 @@ impl Tools {
 
 impl ToolHost for Tools {
     fn tool_schemas(&self) -> Vec<Value> {
-        ["quick", "slow", "gated", "run_in_terminal"]
+        ["quick", "slow", "gated", "hooked", "run_in_terminal"]
             .iter()
             .map(|n| function_schema(n, n, json!({"type": "object", "properties": {}})))
             .collect()
@@ -213,6 +231,9 @@ impl ToolHost for Tools {
                 let _dropped = OnDrop(Arc::clone(&self.dropped));
                 std::future::pending::<()>().await;
             }
+            if name == "hooked" {
+                self.hook.run();
+            }
             if name == "gated" {
                 self.release.notified().await;
             }
@@ -226,6 +247,8 @@ impl ToolHost for Tools {
 
 #[derive(Default)]
 struct Desktop {
+    /// Run inside every action, before it returns.
+    hook: Hook,
     acted: Mutex<Vec<Intent>>,
     /// Actions never return.
     stuck: AtomicBool,
@@ -248,6 +271,7 @@ impl Actuator for Desktop {
             if self.stuck.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
+            self.hook.run();
             if self.failing.load(Ordering::SeqCst) {
                 return Err("no player".into());
             }
@@ -710,10 +734,21 @@ async fn stop_during_a_local_action() {
     assert!(failed_with(&finished(turn).await, "stopped"));
     assert_eq!(rig.state().await, State::Idle);
     assert_eq!(rig.api.requests(), 0, "a stopped action doesn't escalate");
+    let events = rig.events();
+    assert_no_tool_finished(&events);
+    // What takes the action off the overlay instead.
+    assert!(matches!(
+        events.iter().rfind(|e| matches!(e, Event::State { .. })),
+        Some(Event::State { state: State::Idle })
+    ));
+}
+
+fn assert_no_tool_finished(events: &[Event]) {
     assert!(
-        rig.events()
+        !events
             .iter()
-            .any(|e| matches!(e, Event::ToolFinished { ok: false, .. }))
+            .any(|e| matches!(e, Event::ToolFinished { .. })),
+        "{events:?}"
     );
 }
 
@@ -747,6 +782,102 @@ async fn stop_during_a_confirmed_action() {
             .iter()
             .any(|e| matches!(e, Event::HoldResolved { executed: true, .. }))
     );
+}
+
+/// A local command that fails just as Stop lands must not go on to the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_a_failing_local_action_ends_there() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![says("Hello.")]).await;
+    rig.desktop.failing.store(true, Ordering::SeqCst);
+    let engine = Arc::clone(&rig.engine);
+    rig.desktop.hook.set(move || {
+        engine.stop();
+    });
+
+    let result = rig.turn("maximize this window").await;
+    assert!(failed_with(&result, "stopped"), "{result:?}");
+    assert_eq!(rig.api.requests(), 0);
+    assert_no_tool_finished(&rig.events());
+
+    // Nor does the model hear of it later.
+    rig.turn("hello there").await;
+    let sent = rig.api.messages(0);
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+}
+
+/// The same for a harmless command, which would otherwise take over as a new
+/// instruction and cancel what the user started after the Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_a_failing_harmless_command_leaves_later_work_alone() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![]).await;
+    rig.desktop.failing.store(true, Ordering::SeqCst);
+    let engine = Arc::clone(&rig.engine);
+    rig.desktop.hook.set(move || {
+        engine.stop();
+        // Held after the Stop.
+        engine
+            .gate()
+            .park("run_in_terminal", reboot().1, "reboot".into());
+    });
+
+    let result = rig.turn("pause").await;
+    assert!(failed_with(&result, "stopped"), "{result:?}");
+    assert_eq!(rig.engine.gate().pending().len(), 1);
+    assert_eq!(rig.api.requests(), 0);
+}
+
+/// A second Stop finds nothing, even while the first task is still letting go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_stop_in_a_row_finds_nothing() {
+    let _turn = exclusive().await;
+    let rig = Rig::new(vec![calls(&[("hooked", json!({}))])]).await;
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let (engine, seen) = (Arc::clone(&rig.engine), Arc::clone(&stops));
+    rig.tools.hook.set(move || {
+        // Called from inside the task, so it cannot have ended.
+        seen.lock().unwrap().extend([engine.stop(), engine.stop()]);
+    });
+    finished(rig.say("do the thing")).await;
+    assert_eq!(*stops.lock().unwrap(), [(true, 0), (false, 0)]);
+}
+
+/// Stop lands as the model's turn completes: the tokens still count, but no
+/// event follows the Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_task_sends_no_late_usage() {
+    let _turn = exclusive().await;
+    let Step::Stream(mut payloads) = calls(&[("hooked", json!({})), reboot()]) else {
+        unreachable!()
+    };
+    payloads.push(
+        json!({"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 2,
+            "total_tokens": 42}})
+        .to_string(),
+    );
+    let mut rig = Rig::new(vec![Step::Stream(payloads)]).await;
+    let engine = Arc::clone(&rig.engine);
+    rig.tools.hook.set(move || {
+        engine.stop();
+    });
+
+    let result = rig.turn("do two things").await;
+    assert!(failed_with(&result, "stopped"), "{result:?}");
+    let events = rig.events();
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Usage { .. })),
+        "{events:?}"
+    );
+    let Response::Doctor(report) = rig.engine.handle(Command::Doctor).await else {
+        panic!()
+    };
+    let usage = report
+        .checks
+        .iter()
+        .find(|c| c.name == "token use")
+        .unwrap();
+    assert!(usage.detail.contains("42"), "{}", usage.detail);
 }
 
 // --- a new instruction ---
@@ -983,6 +1114,25 @@ async fn a_failed_request_beside_a_running_action_does_not_show_idle() {
     rig.tools.release_terminal.notify_one();
     within(confirm).await.unwrap();
     assert_eq!(rig.state().await, State::Idle);
+}
+
+/// Out of time while the client is being set up is not the provider failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deadline_passed_before_the_client_exists_is_not_an_ai_failure() {
+    let _turn = exclusive().await;
+    let cfg = Config {
+        provider: "no-such-provider".into(),
+        task_deadline_secs: 0,
+        ..Config::default()
+    };
+    let mut rig = Rig::with(vec![], cfg, None).await;
+    let result = rig.turn("plan my week").await;
+    assert!(
+        matches!(&result, TurnResult::Failed { reason } if reason.starts_with("ran out of time")),
+        "{result:?}"
+    );
+    assert_eq!(ai_failures(&rig.events()), 0);
+    assert_eq!(rig.last_ai_failure().await, None);
 }
 
 /// The switch waits for the turn to save its history, then clears it.

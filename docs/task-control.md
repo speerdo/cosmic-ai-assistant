@@ -46,7 +46,10 @@ player command.
 It is the same while paused and while the screen is locked.
 
 Once Stop returns, the stopped task starts no further tool call, and its late
-text, speech, events and holds are dropped.
+text, speech, events and holds are dropped. It sends no `ToolFinished` or
+`Usage`: clients take the action down on the `Idle` state, and the tokens still
+show in `cosmo doctor`. The one event that may follow is `HoldResolved` for a
+confirmed action that Stop cut off, which closes its card.
 
 **What Stop cannot take back.** A call that was already running may still take
 effect: a command sent to the terminal keeps running there, the desktop agent
