@@ -32,8 +32,8 @@
 //! `speech` feature.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -88,6 +88,12 @@ impl SpeechKey for DefaultSpeechKey {
 pub struct StateCell {
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
+    /// Counts state writes, for [`StateCell::flash`].
+    writes: AtomicU64,
+    /// The write that began the latest flash.
+    flashed: AtomicU64,
+    /// See [`StateCell::resting`].
+    resting: OnceLock<Box<dyn Fn() -> State + Send + Sync>>,
 }
 
 impl StateCell {
@@ -95,7 +101,21 @@ impl StateCell {
         Self {
             state: Mutex::new(State::Idle),
             events,
+            writes: AtomicU64::new(0),
+            flashed: AtomicU64::new(0),
+            resting: OnceLock::new(),
         }
+    }
+
+    /// Say what the daemon shows when nothing is being said or heard.
+    pub fn set_resting(&self, resting: impl Fn() -> State + Send + Sync + 'static) {
+        let _ = self.resting.set(Box::new(resting));
+    }
+
+    /// What to go back to once something on top of it ends: the state of a
+    /// task still in hand, `Waiting` on a held action, else `Idle`.
+    pub fn resting(&self) -> State {
+        self.resting.get().map_or(State::Idle, |f| f())
     }
 
     pub fn get(&self) -> State {
@@ -109,21 +129,73 @@ impl StateCell {
 
     pub fn set(&self, state: State) {
         let mut guard = self.state.lock().unwrap();
-        *guard = state;
-        let _ = self.events.send(Event::State { state });
+        self.write(&mut guard, state);
     }
 
-    /// Set `state` only if `generation` still equals `expected`. The check
-    /// and the write happen under the state lock, which
-    /// [`Speech::interrupt`] also takes.
-    fn set_if_current(&self, generation: &AtomicU64, expected: u64, state: State) -> bool {
-        let mut guard = self.state.lock().unwrap();
-        if generation.load(Ordering::SeqCst) != expected {
-            return false;
-        }
+    fn write(&self, guard: &mut State, state: State) -> u64 {
         *guard = state;
         let _ = self.events.send(Event::State { state });
-        true
+        self.writes.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether something is being said: `Speaking`, and not only shown by
+    /// [`StateCell::flash`].
+    pub fn speaking(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        *state == State::Speaking
+            && self.writes.load(Ordering::SeqCst) != self.flashed.load(Ordering::SeqCst)
+    }
+
+    /// Show `state` for `hold`, then go back to resting, unless the state is set again
+    /// meanwhile.
+    pub fn flash(self: &Arc<Self>, state: State, hold: Duration) {
+        let write = {
+            let mut guard = self.state.lock().unwrap();
+            let write = self.write(&mut guard, state);
+            self.flashed.store(write, Ordering::SeqCst);
+            write
+        };
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(hold).await;
+            let mut guard = this.state.lock().unwrap();
+            if this.writes.load(Ordering::SeqCst) == write {
+                let resting = this.resting();
+                this.write(&mut guard, resting);
+            }
+        });
+    }
+
+    /// Go back to resting, only if `generation` still equals `expected`. The
+    /// check and the write happen under the state lock, which
+    /// [`Speech::interrupt`] also takes.
+    fn rest_if_current(&self, generation: &AtomicU64, expected: u64) {
+        let mut guard = self.state.lock().unwrap();
+        if generation.load(Ordering::SeqCst) == expected {
+            let resting = self.resting();
+            self.write(&mut guard, resting);
+        }
+    }
+
+    /// Queue audio with `queue`, moving to `state` first, only if
+    /// `generation` still equals `expected`. All under the lock
+    /// [`Speech::interrupt`] takes, so nothing can be queued after the
+    /// interrupt that was meant to cut it off.
+    fn admit<T>(
+        &self,
+        generation: &AtomicU64,
+        expected: u64,
+        state: Option<State>,
+        queue: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut guard = self.state.lock().unwrap();
+        if generation.load(Ordering::SeqCst) != expected {
+            return None;
+        }
+        if let Some(state) = state {
+            self.write(&mut guard, state);
+        }
+        Some(queue())
     }
 }
 
@@ -238,10 +310,8 @@ impl Speech {
     /// Stop whatever is being said and invalidate every in-flight speech
     /// task. Called at the start of each new turn.
     pub fn interrupt(&self) {
-        {
-            let _guard = self.state.state.lock().unwrap();
-            self.generation.fetch_add(1, Ordering::SeqCst);
-        }
+        let _guard = self.state.state.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.sink.stop();
     }
 
@@ -256,8 +326,7 @@ impl Speech {
                 tracing::warn!(error = %err, "reply not spoken");
             }
             *this.last_error.lock().unwrap() = result.err();
-            this.state
-                .set_if_current(&this.generation, generation, State::Idle);
+            this.state.rest_if_current(&this.generation, generation);
         });
     }
 
@@ -273,15 +342,18 @@ impl Speech {
             .await
             .map_err(|e| e.to_string())?;
         let clip = Clip::new(pcm.sample_rate, pcm.data).map_err(|e| e.to_string())?;
+        let duration = clip.duration();
         // Admit only if no newer turn began while we were synthesizing.
-        if !self
-            .state
-            .set_if_current(&self.generation, generation, State::Speaking)
-        {
+        let Some(playing) =
+            self.state
+                .admit(&self.generation, generation, Some(State::Speaking), || {
+                    self.sink.play(clip)
+                })
+        else {
             return Ok(());
-        }
-        *self.last_ttfa.lock().unwrap() = Some((started.elapsed(), clip.duration()));
-        match self.sink.play(clip).await {
+        };
+        *self.last_ttfa.lock().unwrap() = Some((started.elapsed(), duration));
+        match playing.await {
             Ok(Outcome::Played | Outcome::Cancelled) => Ok(()),
             Err(e) => Err(e.to_string()),
         }
@@ -298,6 +370,13 @@ impl Speech {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let this = Arc::clone(self);
+        let queued = Arc::new(AtomicBool::new(false));
+        let stream = SpeechStream {
+            tx: Some(tx),
+            speech: Arc::clone(self),
+            generation,
+            queued: Arc::clone(&queued),
+        };
         tokio::spawn(async move {
             let started = Instant::now();
             let mut pending = String::new();
@@ -336,6 +415,7 @@ impl Speech {
                     {
                         Ok(Some(done)) => {
                             first = false;
+                            queued.store(true, Ordering::SeqCst);
                             playing.push(done);
                         }
                         Ok(None) => return,
@@ -353,10 +433,9 @@ impl Speech {
                 tracing::warn!(error = %err, "streamed reply not fully spoken");
             }
             *this.last_error.lock().unwrap() = result.err();
-            this.state
-                .set_if_current(&this.generation, generation, State::Idle);
+            this.state.rest_if_current(&this.generation, generation);
         });
-        SpeechStream { tx: Some(tx) }
+        stream
     }
 
     /// Synthesize one sentence and queue it; `None` if a newer turn began
@@ -377,23 +456,23 @@ impl Speech {
             .await
             .map_err(|e| e.to_string())?;
         let clip = Clip::new(pcm.sample_rate, pcm.data).map_err(|e| e.to_string())?;
-        let admitted = if first {
-            self.state
-                .set_if_current(&self.generation, generation, State::Speaking)
-        } else {
-            self.generation.load(Ordering::SeqCst) == generation
-        };
-        if !admitted {
+        let duration = clip.duration();
+        let Some(playing) = self.state.admit(
+            &self.generation,
+            generation,
+            first.then_some(State::Speaking),
+            || self.sink.play(clip),
+        ) else {
             return Ok(None);
-        }
+        };
         if first {
-            *self.last_ttfa.lock().unwrap() = Some((started.elapsed(), clip.duration()));
+            *self.last_ttfa.lock().unwrap() = Some((started.elapsed(), duration));
             tracing::info!(
                 ttfa_ms = started.elapsed().as_millis() as u64,
                 "first sentence queued"
             );
         }
-        Ok(Some(self.sink.play(clip)))
+        Ok(Some(playing))
     }
 
     /// Play a cached reflex phrase by key — a buffer push, no synthesis.
@@ -631,11 +710,16 @@ impl Speech {
         let clip = Clip::new(pcm.sample_rate, pcm.data).map_err(|e| e.to_string())?;
         self.interrupt();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.state
-            .set_if_current(&self.generation, generation, State::Speaking);
-        let played = self.sink.play(clip).await;
-        self.state
-            .set_if_current(&self.generation, generation, State::Idle);
+        let Some(playing) =
+            self.state
+                .admit(&self.generation, generation, Some(State::Speaking), || {
+                    self.sink.play(clip)
+                })
+        else {
+            return Ok(key);
+        };
+        let played = playing.await;
+        self.state.rest_if_current(&self.generation, generation);
         played.map_err(|e| e.to_string())?;
         Ok(key)
     }
@@ -740,6 +824,10 @@ fn unknown_voice(key: &VoiceKey) -> String {
 /// Text in, speech out, sentence by sentence (see [`Speech::speak_stream`]).
 pub struct SpeechStream {
     tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    speech: Arc<Speech>,
+    generation: u64,
+    /// Some of it has been queued for playing.
+    queued: Arc<AtomicBool>,
 }
 
 impl SpeechStream {
@@ -748,6 +836,17 @@ impl SpeechStream {
         if let Some(tx) = &self.tx {
             let _ = tx.send(text.to_owned());
         }
+    }
+
+    /// Something else took over, so this stream no longer sets the state.
+    pub fn superseded(&self) -> bool {
+        self.speech.generation.load(Ordering::SeqCst) != self.generation
+    }
+
+    /// It was interrupted before any of it was queued, so none will be.
+    pub fn unheard(&self) -> bool {
+        !self.queued.load(Ordering::SeqCst)
+            && self.speech.generation.load(Ordering::SeqCst) != self.generation
     }
 
     /// The reply is complete: speak what's left.

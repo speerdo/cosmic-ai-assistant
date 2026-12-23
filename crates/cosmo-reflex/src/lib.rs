@@ -22,7 +22,7 @@ mod normalize;
 
 pub use apps::{AppIndex, AppMatch, AppRef};
 pub use intent::{Ask, Intent, MediaCommand, VolumeCommand};
-pub use matcher::{Match, Matcher, THRESHOLD};
+pub use matcher::{Match, Matcher, THRESHOLD, is_stop};
 pub use normalize::words;
 
 #[cfg(test)]

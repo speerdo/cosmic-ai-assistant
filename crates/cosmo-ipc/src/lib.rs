@@ -105,6 +105,9 @@ pub enum Command {
     Confirm { token: String },
     /// Reject a pending held action without executing it.
     Cancel { token: String },
+    /// Stop: cancel the task in hand and any held action, and cut speech.
+    /// Works while paused or locked, and never starts anything.
+    Stop,
     /// Pause/resume accepting new turns.
     Toggle,
     /// Start listening, or stop and commit if already listening: the
@@ -206,6 +209,12 @@ pub enum Response {
     Cancelled {
         ok: bool,
         reason: Option<String>,
+    },
+    /// What [`Command::Stop`] found to stop: a task or speech, and how many
+    /// held actions.
+    Stopped {
+        task: bool,
+        holds: u32,
     },
     Toggled {
         paused: bool,
@@ -361,6 +370,9 @@ pub enum TurnResult {
         /// What the action reported.
         summary: String,
     },
+    /// The turn was "stop" or "cancel": handled locally, as
+    /// [`Command::Stop`].
+    Stopped { task: bool, holds: u32 },
     /// A spoken confirm arrived with no trigger key held (open mic): it
     /// resolved nothing and went nowhere else (gate invariant #5).
     ConfirmNeedsKey,

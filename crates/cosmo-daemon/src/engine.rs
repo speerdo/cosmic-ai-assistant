@@ -16,19 +16,22 @@
 //! - `speak/synthesize`, `speak/push`, `speak/first_audio` — (phase 2) the
 //!   spoken reply's hops (`speech.rs`, `cosmo-audio`)
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use tokio::sync::broadcast;
 use tracing::Instrument;
 
 use cosmo_config::Config;
-use cosmo_gate::{ConfirmResult, Gate, LockSource, LockState, UtteranceSource};
+use cosmo_gate::{ConfirmResult, Gate, LockSource, LockState, ParkedCall, UtteranceSource};
 use cosmo_mcp::McpHost;
+use cosmo_reason::history::{self, Interruption};
 use cosmo_reason::secret::ProviderKey;
 use cosmo_reason::tools::ToolHost;
 
-use crate::speech::{DefaultSpeechKey, Speech, SpeechSink, StateCell};
+use crate::speech::{DefaultSpeechKey, Speech, SpeechSink, SpeechStream, StateCell};
+use crate::task::{Guarded, Task, Tasks, Working};
 use crate::toolhost::DaemonToolHost;
 
 /// How `announce` reaches the user (spec §2.7): spoken in the active voice
@@ -100,8 +103,18 @@ enum LockMode {
     CosmicDenyAll,
 }
 
-/// The `Failed` reason of a reasoning turn cancelled by a barge-in.
+/// The `Failed` reason of a task replaced by a new instruction.
 const INTERRUPTED: &str = "interrupted";
+/// The `Failed` reason of a task cut off by Stop.
+const STOPPED: &str = "stopped";
+/// How the `Failed` reason of a task past its deadline begins.
+const TOO_LONG: &str = "ran out of time";
+/// The `Failed` reason of an instruction given while paused.
+const PAUSED: &str = "daemon is paused (cosmo toggle to resume)";
+/// Shown for a spoken Stop that found nothing.
+const NOTHING_TO_STOP: &str = "Nothing to stop.";
+/// How long a reply that isn't spoken stays up on the overlay.
+const NOTICE: Duration = Duration::from_secs(3);
 
 /// Where to start the retained tail of `history` so the result is a *valid*
 /// conversation, keeping at most `keep` messages.
@@ -117,6 +130,74 @@ fn tail_start(history: &[serde_json::Value], keep: usize) -> usize {
         start += 1;
     }
     start
+}
+
+fn failed(reason: &str) -> TurnResult {
+    TurnResult::Failed {
+        reason: reason.into(),
+    }
+}
+
+/// What a reasoning turn leaves for `finish_reasoning`.
+struct Finished<'a> {
+    /// Held until the history is saved and the result recorded.
+    slot: tokio::sync::MutexGuard<'a, Option<cosmo_reason::Reasoner>>,
+    source: UtteranceSource,
+    provider: &'static str,
+    usage: Option<cosmo_reason::TurnUsage>,
+    /// Dropped before anything is published, so it no longer shows.
+    working: Working<'a>,
+    outcome: Result<Result<cosmo_reason::ToolOutcome, cosmo_reason::ReasonError>, Interruption>,
+    history: Vec<serde_json::Value>,
+    /// The history's length before the turn.
+    before: usize,
+    text: &'a str,
+    /// A tool call was running when the turn was cut.
+    running: bool,
+    spoken: Option<SpeechStream>,
+    /// A harmless command came in while the turn ran.
+    silenceable: bool,
+}
+
+/// What a task that ran out of time says.
+fn too_long_line(done: &[String], not_done: &[String]) -> String {
+    let mut line = "I ran out of time and stopped.".to_owned();
+    if done.is_empty() && not_done.is_empty() {
+        line.push_str(" I hadn't done anything yet.");
+        return line;
+    }
+    if !done.is_empty() {
+        line.push_str(&format!(" Done: {}.", tool_names(done)));
+    }
+    if not_done.is_empty() {
+        line.push_str(" I didn't get to an answer.");
+    } else {
+        line.push_str(&format!(" Not finished: {}.", tool_names(not_done)));
+    }
+    line
+}
+
+/// Tool names as words, each once, with how often.
+fn tool_names(names: &[String]) -> String {
+    let mut counted: Vec<(&str, usize)> = Vec::new();
+    for name in names {
+        match counted.iter_mut().find(|(n, _)| n == name) {
+            Some((_, count)) => *count += 1,
+            None => counted.push((name, 1)),
+        }
+    }
+    counted
+        .iter()
+        .map(|&(name, count)| {
+            let name = name.replace('_', " ");
+            match count {
+                1 => name,
+                2 => format!("{name} twice"),
+                n => format!("{name} {n} times"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// logind `LockedHint` probe over the system bus.
@@ -259,12 +340,16 @@ pub struct Engine {
     /// locally. Set once, after start-up; until then turns go to reasoning.
     reflex: OnceLock<crate::reflex::Reflex>,
     /// Numbers reflex tool calls for their events.
-    reflex_calls: std::sync::atomic::AtomicU64,
+    reflex_calls: AtomicU64,
     ai: Arc<Reasoning>,
-    /// Counts new turns (`barge_in`). A reasoning turn notes the count when
-    /// it starts and gives up when it changes: the user has moved on, and
-    /// the turn must not keep acting or hold the reasoner.
-    barge: tokio::sync::watch::Sender<u64>,
+    /// Counts harmless commands taken without cancelling the task in hand:
+    /// one may have silenced that task's reply.
+    asides: AtomicU64,
+    /// The user's last key press or `cosmo listen` cut off speech, so a
+    /// "stop" said into that recording did find something.
+    hushed: AtomicBool,
+    /// The tasks in hand and what cuts them short (`crate::task`).
+    tasks: Arc<Tasks>,
     /// A browser sign-in waiting for its browser; a new one replaces it.
     sign_in: Mutex<Option<tokio::task::AbortHandle>>,
     /// COSMIC's lock state, tracked live (`crate::lock`) once started. It
@@ -279,6 +364,19 @@ impl Engine {
             Ok(d) if d.eq_ignore_ascii_case("COSMIC") => LockMode::CosmicDenyAll,
             _ => LockMode::LogindHint,
         };
+        let tasks = Arc::new(Tasks::new());
+        let gate = Arc::new(Gate::new());
+        let state = Arc::new(StateCell::new(events.clone()));
+        let (in_hand, held) = (Arc::clone(&tasks), Arc::clone(&gate));
+        state.set_resting(move || {
+            in_hand.state().unwrap_or_else(|| {
+                if held.pending().is_empty() {
+                    State::Idle
+                } else {
+                    State::Waiting
+                }
+            })
+        });
         Self {
             ai: Arc::new(Reasoning {
                 reasoning_cfg: Mutex::new(cfg.clone()),
@@ -286,12 +384,12 @@ impl Engine {
                 reasoner: tokio::sync::Mutex::new(None),
                 last_usage: Mutex::new(None),
             }),
-            barge: tokio::sync::watch::channel(0).0,
+            tasks,
             sign_in: Mutex::new(None),
             lock_tracker: OnceLock::new(),
             cfg,
-            gate: Arc::new(Gate::new()),
-            state: Arc::new(StateCell::new(events.clone())),
+            gate,
+            state,
             events,
             paused: AtomicBool::new(false),
             version: env!("CARGO_PKG_VERSION"),
@@ -308,7 +406,9 @@ impl Engine {
             ears: OnceLock::new(),
             ears_absent: OnceLock::new(),
             reflex: OnceLock::new(),
-            reflex_calls: std::sync::atomic::AtomicU64::new(0),
+            reflex_calls: AtomicU64::new(0),
+            asides: AtomicU64::new(0),
+            hushed: AtomicBool::new(false),
         }
     }
 
@@ -323,18 +423,27 @@ impl Engine {
         let _ = self.reflex.set(reflex);
     }
 
-    /// The reflex path for one turn: `Some` if it handled the turn, `None`
-    /// to escalate to reasoning, which happens when nothing matched well
-    /// enough, or a match's action failed (blueprint §2's escalation rule:
-    /// escalate rather than report the failure).
-    async fn try_reflex(&self, text: &str) -> Option<TurnResult> {
-        let reflex = self.reflex.get()?;
-        let matched = reflex.matcher.match_text(text)?;
+    /// What the reflex path makes of `text`, if it is sure enough to act.
+    fn reflex_match(&self, text: &str) -> Option<cosmo_reflex::Intent> {
+        let matched = self.reflex.get()?.matcher.match_text(text)?;
         if matched.confidence < cosmo_reflex::THRESHOLD {
             tracing::debug!(confidence = matched.confidence, intent = ?matched.intent, "reflex: below threshold, escalating");
             return None;
         }
-        let intent = matched.intent;
+        Some(matched.intent)
+    }
+
+    /// Carry out a reflex intent: `Some` if it handled the turn, `None` to
+    /// escalate to reasoning, which happens when the action failed
+    /// (blueprint §2's escalation rule: escalate rather than report the
+    /// failure). `owns_state` is false while another task is in hand.
+    async fn run_reflex(
+        &self,
+        intent: &cosmo_reflex::Intent,
+        task: &Task,
+        owns_state: bool,
+    ) -> Option<TurnResult> {
+        let reflex = self.reflex.get()?;
         let (tool, args) = intent.tool_call();
         // Defence in depth: reflex verbs are Allow by construction (the
         // gate test in cosmo-reflex), and are checked again here anyway.
@@ -346,7 +455,7 @@ impl Engine {
             tracing::error!(tool, "reflex: gate did not allow a reflex verb; escalating");
             return None;
         }
-        let action = intent.describe();
+        let working = self.tasks.begin(task, State::Acting, false);
         let call_id = format!(
             "reflex-{}",
             self.reflex_calls.fetch_add(1, Ordering::Relaxed) + 1
@@ -356,30 +465,56 @@ impl Engine {
             tool: tool.to_owned(),
             args: args.to_string(),
         });
-        self.set_state(State::Acting);
+        if owns_state {
+            self.set_state(State::Acting);
+        }
         let started = std::time::Instant::now();
-        let outcome = reflex
-            .actuator
-            .act(&intent)
-            .instrument(tracing::info_span!("ack", tool))
+        // A new instruction leaves it to finish; Stop and the deadline don't.
+        let outcome = task
+            .run(
+                false,
+                reflex
+                    .actuator
+                    .act(intent)
+                    .instrument(tracing::info_span!("ack", tool)),
+            )
             .await;
         let latency_ms = started.elapsed().as_millis() as u64;
-        let _ = self.events.send(Event::ToolFinished {
-            call_id,
-            tool: tool.to_owned(),
-            ok: outcome.is_ok(),
-            latency_ms,
-            summary: match &outcome {
-                Ok(s) | Err(s) => s.clone(),
-            },
-        });
+        let _commit = self.tasks.commit();
+        // Nothing follows a Stop: clients take the action down on `Idle`.
+        if !task.stopped() {
+            let _ = self.events.send(Event::ToolFinished {
+                call_id,
+                tool: tool.to_owned(),
+                ok: matches!(outcome, Ok(Ok(_))),
+                latency_ms,
+                summary: match &outcome {
+                    Ok(Ok(s) | Err(s)) => s.clone(),
+                    Err(_) => "cut off: outcome unknown".into(),
+                },
+            });
+        }
+        let action = intent.describe();
+        // Over: what shows from here is whatever else is in hand.
+        drop(working);
         match outcome {
-            Ok(summary) => {
+            Ok(Ok(summary)) => {
+                if task.stopped() {
+                    return Some(failed(STOPPED));
+                }
                 if let (Some(speech), Some(ack)) = (&self.speech, intent.ack()) {
                     speech.play_phrase(ack);
                 }
                 tracing::info!(%action, latency_ms, "reflex");
-                self.set_state(State::Idle);
+                if task.superseded().is_none() {
+                    // An action beside another task leaves what that one is
+                    // saying, and a recording, alone.
+                    if owns_state {
+                        self.set_state(self.state.resting());
+                    } else {
+                        self.settle_state();
+                    }
+                }
                 // A question's answer is the action's result.
                 if intent.speaks()
                     && let Some(speech) = &self.speech
@@ -388,10 +523,13 @@ impl Engine {
                 }
                 Some(TurnResult::Reflexed { action, summary })
             }
-            Err(why) => {
+            // Stopped as it failed: it goes no further.
+            Ok(Err(_)) if task.stopped() => Some(failed(STOPPED)),
+            Ok(Err(why)) => {
                 tracing::info!(%action, %why, "reflex action failed; escalating");
                 None
             }
+            Err(why) => Some(self.cut_off(task, why, &[], &[tool.to_owned()])),
         }
     }
 
@@ -505,6 +643,17 @@ impl Engine {
         )));
     }
 
+    /// [`Engine::attach_speech`] with the caller's voices (tests).
+    pub fn attach_speech_with(&mut self, voices: cosmo_tts::Registry, sink: Arc<dyn SpeechSink>) {
+        self.speech = Some(Arc::new(Speech::with_registry(
+            self.cfg.clone(),
+            voices,
+            sink,
+            Arc::new(DefaultSpeechKey),
+            Arc::clone(&self.state),
+        )));
+    }
+
     /// Load the voice provider in the background (see [`Speech::warm`]).
     pub fn warm_speech(&self) {
         if let Some(speech) = &self.speech {
@@ -546,16 +695,9 @@ impl Engine {
         }
     }
 
-    /// A new turn has begun: cut off any reply still being spoken, and
-    /// cancel any reasoning turn still running.
-    fn barge_in(&self) {
-        self.barge.send_modify(|n| *n += 1);
-        self.interrupt_speech();
-    }
-
     /// Cut off any reply still being spoken. Only that: a trigger-key press
-    /// alone is also the user's Right Ctrl (a stray Ctrl+C), so the turn in
-    /// flight is cancelled only once a new turn actually arrives.
+    /// alone is also the user's Right Ctrl (a stray Ctrl+C), so the task in
+    /// hand is cancelled only once a new instruction actually arrives.
     fn interrupt_speech(&self) {
         if let Some(speech) = &self.speech {
             speech.interrupt();
@@ -663,6 +805,10 @@ impl Engine {
     fn drop_hold(&self, token: &str, why: &str) -> bool {
         let ok = self.gate.reject(token);
         if ok {
+            self.settle_hold(
+                token,
+                &format!("NOT RUN: the held action was cancelled ({why})."),
+            );
             let _ = self.events.send(Event::HoldResolved {
                 token: token.to_owned(),
                 executed: false,
@@ -671,10 +817,117 @@ impl Engine {
             // Nothing left to wait on: leave Waiting, or the next turn
             // starts from a state that is no longer true.
             if self.gate.pending().is_empty() && self.state() == State::Waiting {
-                self.set_state(State::Idle);
+                self.set_state(self.state.resting());
             }
         }
         ok
+    }
+
+    /// Record in the history what became of a held call.
+    fn settle_hold(&self, token: &str, result: &str) {
+        history::settle_held(&mut self.history.lock().unwrap(), token, result);
+    }
+
+    /// Cancel every held action. Returns how many there were.
+    fn drop_holds(&self, why: &str) -> u32 {
+        self.gate
+            .pending()
+            .iter()
+            .filter(|p| self.drop_hold(&p.token, why))
+            .count() as u32
+    }
+
+    /// Stop (`docs/task-control.md`): cancel the task in hand and any held
+    /// action, and cut speech. It works paused or locked, and never starts
+    /// anything. Returns whether there was a task or speech, and how many
+    /// held actions.
+    pub fn stop(&self) -> (bool, u32) {
+        let _commit = self.tasks.commit();
+        // A task already cut may still be letting go: it isn't one to stop.
+        let task = self.tasks.state().is_some() || self.state.speaking();
+        self.tasks.cut(true);
+        self.interrupt_speech();
+        let holds = self.drop_holds("stopped");
+        // A recording carries on: its state is the ears' to end.
+        if self.state() != State::Listening {
+            self.set_state(State::Idle);
+        }
+        tracing::info!(task, holds, "stop");
+        (task, holds)
+    }
+
+    /// A "stop" said or typed as a turn.
+    fn stop_turn(&self, source: UtteranceSource) -> TurnResult {
+        let hushed = source != UtteranceSource::Typed && self.hushed.swap(false, Ordering::SeqCst);
+        let (task, holds) = self.stop();
+        let task = task || hushed;
+        // So a spoken Stop with nothing to do doesn't look like a miss.
+        if !task && holds == 0 && source != UtteranceSource::Typed {
+            self.show(NOTHING_TO_STOP);
+        }
+        TurnResult::Stopped { task, holds }
+    }
+
+    /// Show `text` on the overlay briefly, without speaking it.
+    fn show(&self, text: &str) {
+        let _ = self.events.send(Event::Reply { text: text.into() });
+        self.state.flash(State::Speaking, NOTICE);
+    }
+
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(self.cfg.task_deadline_secs)
+    }
+
+    /// Go back to resting, unless a recording or speech is on top.
+    fn settle_state(&self) {
+        if self.state() != State::Listening && !self.state.speaking() {
+            self.set_state(self.state.resting());
+        }
+    }
+
+    /// A new instruction: cancel the task in hand and the held actions it
+    /// replaces, cut speech, and return the new task. `after` is the harmless
+    /// command it grew out of: if that was stopped, nothing is cancelled and
+    /// there is no new task.
+    fn new_task(&self, after: Option<&Task>) -> Option<Task> {
+        let _commit = self.tasks.commit();
+        if after.is_some_and(Task::stopped) {
+            return None;
+        }
+        self.tasks.cut(false);
+        self.interrupt_speech();
+        self.drop_holds("replaced by a new instruction");
+        Some(self.tasks.watch(self.deadline()))
+    }
+
+    /// How a cut task ends. Only one that ran out of time says anything: what
+    /// it got done and what it didn't. Call with [`Tasks::commit`] held.
+    fn cut_off(
+        &self,
+        task: &Task,
+        why: Interruption,
+        done: &[String],
+        not_done: &[String],
+    ) -> TurnResult {
+        // A Stop or a new instruction that arrived since outranks the clock.
+        match task.superseded().unwrap_or(why) {
+            Interruption::Replaced => failed(INTERRUPTED),
+            Interruption::Stopped => failed(STOPPED),
+            Interruption::TooLong => {
+                let said = too_long_line(done, not_done);
+                self.interrupt_speech();
+                if let Some(speech) = &self.speech {
+                    let _ = self.events.send(Event::Reply { text: said.clone() });
+                    self.set_state(State::Thinking);
+                    speech.speak(said);
+                } else {
+                    self.show(&said);
+                }
+                let secs = self.cfg.task_deadline_secs;
+                tracing::warn!(secs, "task deadline reached; stopped");
+                failed(&format!("{TOO_LONG} ({secs} s limit)"))
+            }
+        }
     }
 
     /// Cancel held actions older than `max_age`: a voice request nobody
@@ -770,6 +1023,10 @@ impl Engine {
                 }
             }
             Command::Listen => self.listen(),
+            Command::Stop => {
+                let (task, holds) = self.stop();
+                Response::Stopped { task, holds }
+            }
             Command::Toggle => {
                 let paused = !self.paused.load(Ordering::SeqCst);
                 self.paused.store(paused, Ordering::SeqCst);
@@ -1285,7 +1542,7 @@ impl Engine {
         source: UtteranceSource,
         (sentence, reason): (String, String),
     ) -> TurnResult {
-        self.set_state(State::Idle);
+        self.set_state(self.state.resting());
         let _ = self.events.send(Event::AiFailure {
             reason: reason.clone(),
         });
@@ -1297,55 +1554,81 @@ impl Engine {
         TurnResult::Failed { reason }
     }
 
-    /// One user turn, typed or spoken. Confirmation and reflexes stay local.
+    /// One user turn, typed or spoken; `source` is where it came from.
+    /// Stop, whole-utterance confirms and reflexes stay local (a confirm only
+    /// from a source that may confirm: gate invariant #5); everything else
+    /// runs the reasoning tool loop.
     pub async fn utterance(&self, text: String, source: UtteranceSource) -> TurnResult {
+        // Stop comes first: it works paused, locked or mid-call, needs no
+        // model, and only ever stops things.
+        if cosmo_reflex::is_stop(&text) {
+            return self.stop_turn(source);
+        }
         if self.paused.load(Ordering::SeqCst) {
-            return self.local_failure(source, "daemon is paused (cosmo toggle to resume)");
+            return self.local_failure(source, PAUSED);
         }
 
         let turn_span = tracing::info_span!("turn");
-        self.barge_in();
-        // A newer turn arriving after this point cancels this one.
-        let barge_at = *self.barge.borrow();
         self.gate.begin_turn();
         // Refresh lock state before every turn (plan §1.2: between turns
         // and on lock-source signals).
         self.refresh_lock();
 
-        // Whole-utterance confirm: resolve locally, no model round trip.
-        let confirm = self.gate.confirm_utterance(&text, source);
-        if let ConfirmResult::NeedsKey = confirm {
-            // Heard on an open mic: it confirms nothing, and it must not
-            // reach the model dressed as the user's approval either.
-            if let Some(speech) = &self.speech {
-                speech.play_phrase("confirm-needs-key");
+        // Whole-utterance confirm: resolve locally, no model round trip. It
+        // isn't a new instruction, so it cancels nothing. Watched from
+        // before the hold is taken, so a Stop in between isn't missed.
+        let confirming = self.tasks.watch(self.deadline());
+        match self.gate.confirm_utterance(&text, source) {
+            ConfirmResult::NeedsKey => {
+                // Heard on an open mic: it confirms nothing, and it must not
+                // reach the model dressed as the user's approval either.
+                self.interrupt_speech();
+                if let Some(speech) = &self.speech {
+                    speech.play_phrase("confirm-needs-key");
+                }
+                return cosmo_ipc::TurnResult::ConfirmNeedsKey;
             }
-            return cosmo_ipc::TurnResult::ConfirmNeedsKey;
-        }
-        if let ConfirmResult::Executed(parked) = confirm {
-            self.set_state(State::Acting);
-            let summary = self.execute_parked(&parked.tool, &parked.args).await;
-            let _ = self.events.send(Event::HoldResolved {
-                token: parked.token.clone(),
-                executed: true,
-                summary: summary.clone(),
-            });
-            self.set_state(State::Idle);
-            return cosmo_ipc::TurnResult::ConfirmedLocally {
-                token: parked.token,
-                summary,
-            };
+            ConfirmResult::Executed(parked) => {
+                self.interrupt_speech();
+                let summary = self.run_confirmed(&parked, &confirming).await;
+                return cosmo_ipc::TurnResult::ConfirmedLocally {
+                    token: parked.token,
+                    summary,
+                };
+            }
+            _ => {}
         }
 
-        // Reflex path: a safe verb, done locally, no model.
-        if let Some(result) = self.try_reflex(&text).await {
+        // Reflex path: a safe verb, done locally, no model. Player controls,
+        // volume, time and date leave the task in hand and its holds alone.
+        let intent = self.reflex_match(&text);
+        let mut aside = None;
+        if let Some(intent) = intent.as_ref().filter(|i| i.is_harmless()) {
+            let task = self.tasks.watch(self.deadline());
+            let alone = self.tasks.working() == 0;
+            self.asides.fetch_add(1, Ordering::SeqCst);
+            if let Some(result) = self.run_reflex(intent, &task, alone).await {
+                return result;
+            }
+            // It failed, so the model gets it, as a new instruction.
+            aside = Some(task);
+        }
+        let Some(task) = self.new_task(aside.as_ref()) else {
+            return failed(STOPPED);
+        };
+        if let Some(intent) = intent.filter(|i| !i.is_harmless())
+            && let Some(result) = self.run_reflex(&intent, &task, true).await
+        {
             return result;
         }
 
         // Reasoning path.
         let Some(tools) = self.tools.lock().unwrap().clone() else {
+            // A local action that failed on the way here left `Acting`.
+            self.settle_state();
             return self.local_failure(source, "agent not connected — check `cosmo doctor`");
         };
+        let working = self.tasks.begin(&task, State::Thinking, true);
 
         // Key resolution is lazy (first reasoning turn) — a locked keyring
         // at boot must not have killed the daemon (plan §1.4). A failure
@@ -1357,7 +1640,15 @@ impl Engine {
             let key = ProviderKey::reasoning(&provider);
             match cosmo_reason::Reasoner::new(Arc::new(rcfg), &key) {
                 Ok(r) => *slot = Some(r),
-                Err(e) => return self.ai_failure(source, &provider, &e),
+                Err(e) => {
+                    let _commit = self.tasks.commit();
+                    drop(working);
+                    let late = task.expired().then_some(Interruption::TooLong);
+                    if let Some(why) = task.superseded().or(late) {
+                        return self.cut_off(&task, why, &[], &[]);
+                    }
+                    return self.ai_failure(source, &provider, &e);
+                }
             }
         }
         let reasoner = slot.as_mut().expect("just created");
@@ -1375,56 +1666,128 @@ impl Engine {
         let context = format!("Today is {}. {profile}", cosmo_tools::search::today());
         reasoner.set_context(context.trim(), &memory);
 
-        self.set_state(State::Thinking);
+        // The turn works on a copy; only what it adds is saved back, so what
+        // a confirmed action records meanwhile is kept.
         let mut history = self.history.lock().unwrap().clone();
+        let before = history.len();
+        let asides = self.asides.load(Ordering::SeqCst);
         // The reply is spoken as it streams, sentence by sentence (§5.3).
-        let spoken = self.speech.as_ref().map(|s| s.speak_stream());
+        let spoken = {
+            let _commit = self.tasks.commit();
+            if task.superseded().is_none() {
+                self.set_state(State::Thinking);
+                self.speech.as_ref().map(|s| s.speak_stream())
+            } else {
+                None
+            }
+        };
         let on_text = |t: &str| {
             if let Some(stream) = &spoken {
                 stream.push(t);
             }
         };
-        // Cancellable: if a newer turn arrives (spoken or typed), this one
-        // is dropped where it stands, between awaits, so the reasoner is
-        // free for the next turn at once. A tool call in flight is
-        // abandoned mid-await; the tools are short and mostly idempotent
-        // (an app launch, a window verb), and agent calls time out anyway.
-        // `history` here is this turn's copy and is never saved on a cancel,
-        // so the stored conversation can't end on a tool call with no
-        // result: the whole turn, the user's message included, is forgotten.
-        let mut barged = self.barge.subscribe();
-        let outcome = tokio::select! {
-            biased;
-            _ = barged.wait_for(|n| *n != barge_at) => None,
-            o = reasoner
-                .turn_streaming(&text, &self.gate, tools.as_ref(), &mut history, &on_text)
-                .instrument(turn_span) => Some(o),
-        };
-        let Some(outcome) = outcome else {
-            drop(slot);
-            if let Some(stream) = spoken {
-                stream.finish();
-            }
-            tracing::info!("reasoning turn cancelled by barge-in");
-            return cosmo_ipc::TurnResult::Failed {
-                reason: INTERRUPTED.into(),
-            };
-        };
-        let usage = reasoner.last_usage().clone();
+        // Cut by Stop, a newer instruction or the deadline, the turn is
+        // dropped where it stands, between awaits, so the reasoner is free
+        // for the next one at once. `history` keeps what got done, and
+        // `finish_reasoning` closes it.
+        let guarded = Guarded::new(tools.as_ref(), &self.tasks, &task);
+        let outcome = task
+            .run(
+                true,
+                reasoner
+                    .turn_streaming(&text, &self.gate, &guarded, &mut history, &on_text)
+                    .instrument(turn_span),
+            )
+            .await;
+        let usage = outcome
+            .is_ok()
+            .then(|| reasoner.last_usage().clone())
+            .filter(|usage| usage.requests > 0);
+        // The history is saved, and the result recorded, before the reasoner
+        // is released, so the next turn and a settings change see both.
         let provider = reasoner.endpoint().provider.name;
-        // Serialize the diagnostic with settings changes, then release the
-        // client before sending events, updating history or playing speech.
-        let outcome = {
-            let mut recovery = self.ai.recovery.lock().unwrap();
-            outcome
-                .inspect(|_| recovery.success(provider))
-                .map_err(|error| recovery.failure(provider, &error))
+        self.finish_reasoning(
+            &task,
+            Finished {
+                slot,
+                source,
+                provider,
+                usage,
+                working,
+                outcome,
+                history,
+                before,
+                text: &text,
+                running: guarded.running(),
+                spoken,
+                silenceable: self.asides.load(Ordering::SeqCst) != asides,
+            },
+        )
+    }
+
+    /// Save what a reasoning turn did and publish how it ended.
+    fn finish_reasoning(&self, task: &Task, turn: Finished<'_>) -> TurnResult {
+        let Finished {
+            slot,
+            source,
+            provider,
+            usage,
+            working,
+            outcome,
+            mut history,
+            before,
+            text,
+            running,
+            spoken,
+            silenceable,
+        } = turn;
+        let _commit = self.tasks.commit();
+        let cut = match &outcome {
+            Err(why) => Some(*why),
+            Ok(_) => task.superseded(),
         };
-        if usage.requests > 0 {
+        // A task that was cut off isn't the provider failing.
+        let notice = {
+            let mut recovery = self.ai.recovery.lock().unwrap();
+            match &outcome {
+                Ok(Ok(_)) => {
+                    recovery.success(provider);
+                    None
+                }
+                Ok(Err(error)) if cut.is_none() => Some(recovery.failure(provider, error)),
+                _ => None,
+            }
+        };
+        if let Some(usage) = &usage {
             *self.ai.last_usage.lock().unwrap() = Some(usage.clone());
         }
+        match &outcome {
+            Err(why) => history::close_interrupted(&mut history, before, text, *why, running),
+            // Parked just as the task was cut: the user never heard of it.
+            Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })) if cut.is_some() => {
+                self.gate.reject(token);
+                history::settle_held(
+                    &mut history,
+                    token,
+                    "NOT RUN: the held action was cancelled.",
+                );
+            }
+            Ok(_) => {}
+        }
+        // A reply or an error can leave a call unanswered, which every
+        // later request would be rejected for.
+        history::answer_calls(&mut history, false);
+        let (done, not_done) = history::progress(&history, before);
+        // Persist a bounded tail of the history (phase 5 replaces this).
+        {
+            let mut hist = self.history.lock().unwrap();
+            hist.extend(history.drain(before..));
+            let tail_from = tail_start(&hist, 20);
+            hist.drain(0..tail_from);
+        }
         drop(slot);
-        if usage.requests > 0 {
+        // Counted above either way; a stopped task sends nothing more.
+        if let Some(usage) = usage.filter(|_| !task.stopped()) {
             let _ = self.events.send(Event::Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
@@ -1433,19 +1796,22 @@ impl Engine {
                 remaining_tokens: usage.remaining_tokens,
             });
         }
+        // A harmless command in between may have silenced the reply before
+        // any of it was queued.
+        let unheard = silenceable && spoken.as_ref().is_some_and(SpeechStream::unheard);
         // Whatever the outcome, the stream ends here: text already written
         // (a reply, or words before a held call) is spoken in full.
         let streamed = spoken.is_some();
+        let cut_short = spoken.as_ref().is_some_and(SpeechStream::superseded);
+        drop(working);
         if let Some(stream) = spoken {
             stream.finish();
         }
-        // Persist a bounded tail of the history (phase 5 replaces this).
-        {
-            let mut hist = self.history.lock().unwrap();
-            *hist = history;
-            let tail_from = tail_start(&hist, 20);
-            hist.drain(0..tail_from);
-        }
+        let outcome = match (cut, outcome) {
+            (None, Ok(outcome)) => outcome,
+            (Some(why), _) => return self.cut_off(task, why, &done, &not_done),
+            (None, Err(why)) => return self.cut_off(task, why, &done, &not_done),
+        };
 
         match outcome {
             Ok(cosmo_reason::ToolOutcome::Reply(reply)) => {
@@ -1455,7 +1821,14 @@ impl Engine {
                 // Already being spoken as it streamed; that task moves
                 // Thinking → Speaking → Idle. The CLI gets its text now.
                 if !streamed {
-                    self.set_state(State::Idle);
+                    self.set_state(self.state.resting());
+                } else if unheard
+                    && self.state() != State::Listening
+                    && let Some(speech) = &self.speech
+                {
+                    speech.speak(reply.clone());
+                } else if cut_short {
+                    self.settle_state();
                 }
                 cosmo_ipc::TurnResult::Completed {
                     reply,
@@ -1484,13 +1857,13 @@ impl Engine {
                 }
             }
             Ok(cosmo_reason::ToolOutcome::ToolRan { .. }) => {
-                self.set_state(State::Idle);
+                self.set_state(self.state.resting());
                 cosmo_ipc::TurnResult::Completed {
                     reply: "tool ran".into(),
                     held: self.pending_ipc_holds(),
                 }
             }
-            Err(notice) => self.report_failure(source, notice),
+            Err(_) => self.report_failure(source, notice.expect("recorded above")),
         }
     }
 
@@ -1525,18 +1898,12 @@ impl Engine {
     /// anything is ever parked.
     async fn confirm(&self, token: String) -> Response {
         self.interrupt_speech();
+        let task = self.tasks.watch(self.deadline());
         self.gate.begin_turn();
         let result = self.gate.confirm_token(&token);
         match result {
             ConfirmResult::Executed(parked) => {
-                self.set_state(State::Acting);
-                let summary = self.execute_parked(&parked.tool, &parked.args).await;
-                let _ = self.events.send(Event::HoldResolved {
-                    token: parked.token.clone(),
-                    executed: true,
-                    summary: summary.clone(),
-                });
-                self.set_state(State::Idle);
+                let summary = self.run_confirmed(&parked, &task).await;
                 Response::Confirm {
                     outcome: IpcConfirmOutcome::Executed {
                         token: parked.token,
@@ -1552,6 +1919,67 @@ impl Engine {
                 outcome: IpcConfirmOutcome::Unknown,
             },
         }
+    }
+
+    /// Run a confirmed call. Stop and the deadline cut it off; a new
+    /// instruction doesn't. Returns what to tell the user about it.
+    async fn run_confirmed(&self, parked: &ParkedCall, task: &Task) -> String {
+        let working = self.tasks.begin(task, State::Acting, false);
+        self.settle_hold(&parked.token, &history::confirmed_running(&parked.token));
+        {
+            let _commit = self.tasks.commit();
+            if !task.stopped() {
+                self.set_state(State::Acting);
+            }
+        }
+        let mut started = false;
+        let outcome = task
+            .run(false, async {
+                started = true;
+                self.execute_parked(&parked.tool, &parked.args).await
+            })
+            .await;
+
+        let _commit = self.tasks.commit();
+        // The output isn't recorded: that would send it to the provider.
+        let (executed, summary, record) = match &outcome {
+            Ok(summary) => (
+                true,
+                summary.clone(),
+                "CONFIRMED by the user and run. Its output isn't recorded here: \
+                 check before saying it worked.",
+            ),
+            Err(_) if started => (
+                true,
+                "cut off while running: outcome unknown".into(),
+                "CONFIRMED by the user, then cut off while it ran: outcome unknown.",
+            ),
+            Err(_) => (
+                false,
+                "stopped before it ran".into(),
+                "NOT RUN: stopped before the confirmed action began.",
+            ),
+        };
+        self.settle_hold(&parked.token, record);
+        drop(working);
+        let _ = self.events.send(Event::HoldResolved {
+            token: parked.token.clone(),
+            executed,
+            summary: summary.clone(),
+        });
+        match outcome {
+            Err(Interruption::TooLong) if !task.stopped() => {
+                self.cut_off(
+                    task,
+                    Interruption::TooLong,
+                    &[],
+                    std::slice::from_ref(&parked.tool),
+                );
+            }
+            _ if !task.stopped() => self.settle_state(),
+            _ => {}
+        }
+        summary
     }
 
     /// Execute a parked (confirmed) call through the same tool host the loop
@@ -1571,7 +1999,11 @@ impl Engine {
 #[cfg(feature = "ears")]
 impl crate::ears::Host for Engine {
     fn set_state(&self, state: State) {
-        self.state.set(state);
+        // The ears are done with `Idle`; a task may still be in hand.
+        self.state.set(match state {
+            State::Idle => self.state.resting(),
+            other => other,
+        });
     }
 
     fn emit(&self, event: Event) {
@@ -1579,7 +2011,12 @@ impl crate::ears::Host for Engine {
     }
 
     fn interrupt_speech(&self) {
+        self.hushed.store(self.state.speaking(), Ordering::SeqCst);
         Engine::interrupt_speech(self);
+    }
+
+    fn can_stop(&self) -> bool {
+        self.tasks.state().is_some() || !self.gate.pending().is_empty() || self.state.speaking()
     }
 
     fn paused(&self) -> bool {

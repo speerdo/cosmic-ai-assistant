@@ -58,6 +58,9 @@ enum Cmd {
     Confirm { token: String },
     /// Reject a held action.
     Cancel { token: String },
+    /// Stop what cosmo is doing: cancels the task and any held action, and
+    /// cuts speech. Works while paused. Bind it to a COSMIC shortcut.
+    Stop,
     /// Pause/resume new turns.
     Toggle,
     /// Start listening, as if the trigger key were held; run it again to
@@ -251,6 +254,7 @@ async fn exchange(
             Cmd::Say { text } => Command::Say { text },
             Cmd::Confirm { token } => Command::Confirm { token },
             Cmd::Cancel { token } => Command::Cancel { token },
+            Cmd::Stop => Command::Stop,
             Cmd::Toggle => Command::Toggle,
             Cmd::Use { provider: None, .. } => Command::Reasoning,
             Cmd::Use {
@@ -517,6 +521,10 @@ fn render(response: Response) -> i32 {
                 println!("{action} — {summary}");
                 0
             }
+            TurnResult::Stopped { task, holds } => {
+                println!("{}", stopped_line(task, holds));
+                0
+            }
             TurnResult::ConfirmNeedsKey => {
                 eprintln!("not confirmed: hold the trigger key while you say it");
                 1
@@ -555,6 +563,10 @@ fn render(response: Response) -> i32 {
         }
         Response::Listening { active } => {
             println!("{}", if active { "listening" } else { "stopped" });
+            0
+        }
+        Response::Stopped { task, holds } => {
+            println!("{}", stopped_line(task, holds));
             0
         }
         Response::Toggled { paused } => {
@@ -638,6 +650,16 @@ fn render(response: Response) -> i32 {
             eprintln!("error: {message}");
             1
         }
+    }
+}
+
+/// What a Stop found, in one line.
+fn stopped_line(task: bool, holds: u32) -> String {
+    match (task, holds) {
+        (false, 0) => "nothing to stop".into(),
+        (_, 0) => "stopped".into(),
+        (_, 1) => "stopped; 1 held action cancelled".into(),
+        (_, n) => format!("stopped; {n} held actions cancelled"),
     }
 }
 

@@ -334,6 +334,21 @@ mod tests {
         assert_eq!(v.transcript, "");
     }
 
+    /// A stopped action sends no `ToolFinished`: `Idle` takes it down.
+    #[test]
+    fn idle_takes_down_an_action_that_never_finished() {
+        let mut v = connected();
+        v.apply(&state(State::Acting));
+        v.apply(&Event::ToolStarted {
+            call_id: "reflex-1".into(),
+            tool: "launch_app".into(),
+            args: r#"{"app":"firefox"}"#.into(),
+        });
+        v.apply(&state(State::Idle));
+        assert_eq!(v.action, None);
+        assert!(!v.visible());
+    }
+
     #[test]
     fn actions_read_as_plain_words() {
         let mut v = connected();
