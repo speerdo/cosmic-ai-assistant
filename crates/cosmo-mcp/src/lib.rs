@@ -9,6 +9,10 @@
 //! - Tool filtering matters: about a dozen of its twenty-odd tools, never all
 //!   of them every turn.
 //! - Adding another MCP server later is config, not code.
+//! - The model never sees a process's command line: app and window results
+//!   are reduced to named fields first (`filter.rs`).
+
+mod filter;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -64,6 +68,8 @@ pub enum HostError {
     NotAllowed(String),
     #[error("tool `{0}` did not answer within {1} s")]
     Timeout(String, u64),
+    #[error("tool `{0}` returned output in an unexpected format, so it was withheld")]
+    UnexpectedOutput(String),
 }
 
 /// The running MCP host: one or more agent connections + the native tools.
@@ -112,14 +118,18 @@ impl McpHost {
         self.agent_tools.values().cloned().collect()
     }
 
-    /// Execute an agent tool call. Returns the raw result text.
+    /// Execute an agent tool call. Returns the result text the model may
+    /// see: app and window records are reduced to named fields.
     pub async fn call_agent_tool(&self, name: &str, args: JsonObject) -> Result<String, HostError> {
         if !self.agent_tools.contains_key(name) {
             return Err(HostError::NotAllowed(name.to_owned()));
         }
         let agent = self.live_agent().await?;
         match tokio::time::timeout(self.call_timeout, agent.call(name, args)).await {
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(text)) => filter::for_model(name, text).map_err(|filter::Unexpected| {
+                tracing::warn!(tool = name, "unexpected agent output withheld");
+                HostError::UnexpectedOutput(name.to_owned())
+            }),
             Ok(Err(e)) => {
                 if is_transport_failure(&e) {
                     tracing::warn!(error = %e, "MCP agent connection lost; will respawn it");
