@@ -80,12 +80,23 @@ The history keeps:
 Every tool call therefore has a result, and the next user message follows an
 assistant message, which every provider accepts.
 
+A turn saves only what it added, so what a confirmed action records while the
+turn runs is kept.
+
+## What the daemon shows
+
+When speech or a recording ends while a task is still in hand, the state goes
+back to that task's (`Thinking` or `Acting`), so it can still be seen and
+stopped. With no task in hand it is `Waiting` if an action is held, else
+`Idle`.
+
 ## Held actions
 
 A held action is cancelled by Stop, by a new instruction, by `cosmo cancel`,
 or by expiry (120 s). Its history entry is rewritten from "HELD" to "NOT RUN".
-A confirmed one is rewritten to say the user confirmed it. Its output is not
-added: that would send it to the provider, and doing that is CAA-13's job.
+A confirmed one reads "confirmed and running" until it ends, then says how it
+ended. Its output is not added: that would send it to the provider, and doing
+that is CAA-13's job.
 
 ## For CAA-13 (carrying on after a confirmation)
 

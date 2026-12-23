@@ -31,7 +31,7 @@ use cosmo_reason::secret::ProviderKey;
 use cosmo_reason::tools::ToolHost;
 
 use crate::speech::{DefaultSpeechKey, Speech, SpeechSink, SpeechStream, StateCell};
-use crate::task::{Guarded, Task, Tasks};
+use crate::task::{Guarded, Task, Tasks, Working};
 use crate::toolhost::DaemonToolHost;
 
 /// How `announce` reaches the user (spec §2.7): spoken in the active voice
@@ -145,6 +145,8 @@ struct Finished<'a> {
     source: UtteranceSource,
     provider: &'static str,
     usage: Option<cosmo_reason::TurnUsage>,
+    /// Dropped before anything is published, so it no longer shows.
+    working: Working<'a>,
     outcome: Result<Result<cosmo_reason::ToolOutcome, cosmo_reason::ReasonError>, Interruption>,
     history: Vec<serde_json::Value>,
     /// The history's length before the turn.
@@ -347,7 +349,7 @@ pub struct Engine {
     /// "stop" said into that recording did find something.
     hushed: AtomicBool,
     /// The tasks in hand and what cuts them short (`crate::task`).
-    tasks: Tasks,
+    tasks: Arc<Tasks>,
     /// A browser sign-in waiting for its browser; a new one replaces it.
     sign_in: Mutex<Option<tokio::task::AbortHandle>>,
     /// COSMIC's lock state, tracked live (`crate::lock`) once started. It
@@ -362,6 +364,19 @@ impl Engine {
             Ok(d) if d.eq_ignore_ascii_case("COSMIC") => LockMode::CosmicDenyAll,
             _ => LockMode::LogindHint,
         };
+        let tasks = Arc::new(Tasks::new());
+        let gate = Arc::new(Gate::new());
+        let state = Arc::new(StateCell::new(events.clone()));
+        let (in_hand, held) = (Arc::clone(&tasks), Arc::clone(&gate));
+        state.set_resting(move || {
+            in_hand.state().unwrap_or_else(|| {
+                if held.pending().is_empty() {
+                    State::Idle
+                } else {
+                    State::Waiting
+                }
+            })
+        });
         Self {
             ai: Arc::new(Reasoning {
                 reasoning_cfg: Mutex::new(cfg.clone()),
@@ -369,12 +384,12 @@ impl Engine {
                 reasoner: tokio::sync::Mutex::new(None),
                 last_usage: Mutex::new(None),
             }),
-            tasks: Tasks::new(),
+            tasks,
             sign_in: Mutex::new(None),
             lock_tracker: OnceLock::new(),
             cfg,
-            gate: Arc::new(Gate::new()),
-            state: Arc::new(StateCell::new(events.clone())),
+            gate,
+            state,
             events,
             paused: AtomicBool::new(false),
             version: env!("CARGO_PKG_VERSION"),
@@ -440,7 +455,7 @@ impl Engine {
             tracing::error!(tool, "reflex: gate did not allow a reflex verb; escalating");
             return None;
         }
-        let _working = self.tasks.begin();
+        let working = self.tasks.begin(State::Acting, false);
         let call_id = format!(
             "reflex-{}",
             self.reflex_calls.fetch_add(1, Ordering::Relaxed) + 1
@@ -477,6 +492,8 @@ impl Engine {
             },
         });
         let action = intent.describe();
+        // Over: what shows from here is whatever else is in hand.
+        drop(working);
         match outcome {
             Ok(Ok(summary)) => {
                 if task.stopped() {
@@ -486,8 +503,14 @@ impl Engine {
                     speech.play_phrase(ack);
                 }
                 tracing::info!(%action, latency_ms, "reflex");
-                if owns_state && task.superseded().is_none() {
-                    self.set_state(self.resting_state());
+                if task.superseded().is_none() {
+                    // An action beside another task leaves what that one is
+                    // saying, and a recording, alone.
+                    if owns_state {
+                        self.set_state(self.state.resting());
+                    } else {
+                        self.settle_state();
+                    }
                 }
                 // A question's answer is the action's result.
                 if intent.speaks()
@@ -789,7 +812,7 @@ impl Engine {
             // Nothing left to wait on: leave Waiting, or the next turn
             // starts from a state that is no longer true.
             if self.gate.pending().is_empty() && self.state() == State::Waiting {
-                self.set_state(State::Idle);
+                self.set_state(self.state.resting());
             }
         }
         ok
@@ -849,12 +872,10 @@ impl Engine {
         Duration::from_secs(self.cfg.task_deadline_secs)
     }
 
-    /// What the daemon is waiting on once a task is over.
-    fn resting_state(&self) -> State {
-        if self.gate.pending().is_empty() {
-            State::Idle
-        } else {
-            State::Waiting
+    /// Go back to resting, unless a recording or speech is on top.
+    fn settle_state(&self) {
+        if self.state() != State::Listening && !self.state.speaking() {
+            self.set_state(self.state.resting());
         }
     }
 
@@ -1510,7 +1531,7 @@ impl Engine {
         source: UtteranceSource,
         (sentence, reason): (String, String),
     ) -> TurnResult {
-        self.set_state(self.resting_state());
+        self.set_state(self.state.resting());
         let _ = self.events.send(Event::AiFailure {
             reason: reason.clone(),
         });
@@ -1585,7 +1606,6 @@ impl Engine {
         if aside.is_some_and(|a| a.stopped()) {
             return failed(STOPPED);
         }
-        let _working = self.tasks.begin();
         if let Some(intent) = intent.filter(|i| !i.is_harmless())
             && let Some(result) = self.run_reflex(&intent, &task, true).await
         {
@@ -1594,8 +1614,11 @@ impl Engine {
 
         // Reasoning path.
         let Some(tools) = self.tools.lock().unwrap().clone() else {
+            // A local action that failed on the way here left `Acting`.
+            self.settle_state();
             return self.local_failure(source, "agent not connected — check `cosmo doctor`");
         };
+        let working = self.tasks.begin(State::Thinking, true);
 
         // Key resolution is lazy (first reasoning turn) — a locked keyring
         // at boot must not have killed the daemon (plan §1.4). A failure
@@ -1609,6 +1632,7 @@ impl Engine {
                 Ok(r) => *slot = Some(r),
                 Err(e) => {
                     let _commit = self.tasks.commit();
+                    drop(working);
                     if let Some(why) = task.superseded() {
                         return self.cut_off(&task, why, &[], &[]);
                     }
@@ -1631,6 +1655,8 @@ impl Engine {
         let context = format!("Today is {}. {profile}", cosmo_tools::search::today());
         reasoner.set_context(context.trim(), &memory);
 
+        // The turn works on a copy; only what it adds is saved back, so what
+        // a confirmed action records meanwhile is kept.
         let mut history = self.history.lock().unwrap().clone();
         let before = history.len();
         let asides = self.asides.load(Ordering::SeqCst);
@@ -1676,6 +1702,7 @@ impl Engine {
                 source,
                 provider,
                 usage,
+                working,
                 outcome,
                 history,
                 before,
@@ -1694,6 +1721,7 @@ impl Engine {
             source,
             provider,
             usage,
+            working,
             outcome,
             mut history,
             before,
@@ -1742,7 +1770,7 @@ impl Engine {
         // Persist a bounded tail of the history (phase 5 replaces this).
         {
             let mut hist = self.history.lock().unwrap();
-            *hist = history;
+            hist.extend(history.drain(before..));
             let tail_from = tail_start(&hist, 20);
             hist.drain(0..tail_from);
         }
@@ -1762,6 +1790,8 @@ impl Engine {
         // Whatever the outcome, the stream ends here: text already written
         // (a reply, or words before a held call) is spoken in full.
         let streamed = spoken.is_some();
+        let cut_short = spoken.as_ref().is_some_and(SpeechStream::superseded);
+        drop(working);
         if let Some(stream) = spoken {
             stream.finish();
         }
@@ -1779,12 +1809,14 @@ impl Engine {
                 // Already being spoken as it streamed; that task moves
                 // Thinking → Speaking → Idle. The CLI gets its text now.
                 if !streamed {
-                    self.set_state(State::Idle);
+                    self.set_state(self.state.resting());
                 } else if unheard
                     && self.state() != State::Listening
                     && let Some(speech) = &self.speech
                 {
                     speech.speak(reply.clone());
+                } else if cut_short {
+                    self.settle_state();
                 }
                 cosmo_ipc::TurnResult::Completed {
                     reply,
@@ -1813,7 +1845,7 @@ impl Engine {
                 }
             }
             Ok(cosmo_reason::ToolOutcome::ToolRan { .. }) => {
-                self.set_state(State::Idle);
+                self.set_state(self.state.resting());
                 cosmo_ipc::TurnResult::Completed {
                     reply: "tool ran".into(),
                     held: self.pending_ipc_holds(),
@@ -1880,7 +1912,8 @@ impl Engine {
     /// Run a confirmed call. Stop and the deadline cut it off; a new
     /// instruction doesn't. Returns what to tell the user about it.
     async fn run_confirmed(&self, parked: &ParkedCall, task: &Task) -> String {
-        let _working = self.tasks.begin();
+        let working = self.tasks.begin(State::Acting, false);
+        self.settle_hold(&parked.token, &history::confirmed_running(&parked.token));
         {
             let _commit = self.tasks.commit();
             if !task.stopped() {
@@ -1916,6 +1949,7 @@ impl Engine {
             ),
         };
         self.settle_hold(&parked.token, record);
+        drop(working);
         let _ = self.events.send(Event::HoldResolved {
             token: parked.token.clone(),
             executed,
@@ -1930,7 +1964,7 @@ impl Engine {
                     std::slice::from_ref(&parked.tool),
                 );
             }
-            _ if !task.stopped() => self.set_state(self.resting_state()),
+            _ if !task.stopped() => self.settle_state(),
             _ => {}
         }
         summary
@@ -1953,7 +1987,11 @@ impl Engine {
 #[cfg(feature = "ears")]
 impl crate::ears::Host for Engine {
     fn set_state(&self, state: State) {
-        self.state.set(state);
+        // The ears are done with `Idle`; a task may still be in hand.
+        self.state.set(match state {
+            State::Idle => self.state.resting(),
+            other => other,
+        });
     }
 
     fn emit(&self, event: Event) {
