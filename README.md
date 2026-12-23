@@ -31,6 +31,9 @@ cosmo status                # `commit` is what the running daemon was built from
 
 The overlay and the applet switch to the new version at your next login.
 
+- **`DOWNGRADING`:** `apt` can show this when you go back to `main` from a branch build, or from a build with uncommitted changes. That's expected, so answer `y`.
+- **Building without git** (from a source tarball): the version is always `0.1.0-1`, so an update needs `sudo apt install --reinstall` with the same two files.
+
 Fedora has an `.rpm` spec for COPR in the same folder, which hasn't been built yet.
 
 The daemon is a systemd user unit that the package enables for every user. It starts with your graphical session, or right away with `systemctl --user start cosmo`. The overlay starts at login. Add the applet in Settings → Desktop → Panel → Applets. The daemon runs without root and without the `input` group: the trigger key is read through logind's `uaccess` ACL, which the package's udev rule grants on keyboards for whoever is at the active local seat (Pop!_OS does this already; Fedora doesn't).

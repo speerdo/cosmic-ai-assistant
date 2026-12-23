@@ -36,16 +36,20 @@ fn main() {
 
     // Committing or switching branches changes the answer without touching a
     // source file. `--git-path` finds these in a linked worktree too.
-    let mut refs = vec![
-        "HEAD".to_owned(),
-        "logs/HEAD".to_owned(),
-        "packed-refs".to_owned(),
-    ];
-    refs.extend(git(&root, &["symbolic-ref", "-q", "HEAD"]));
-    for name in refs {
-        if let Some(path) = git(&root, &["rev-parse", "--git-path", &name]) {
-            watch(&root.join(path));
+    let git_path =
+        |name: &str| git(&root, &["rev-parse", "--git-path", name]).map(|path| root.join(path));
+    for name in ["HEAD", "logs/HEAD", "packed-refs"] {
+        if let Some(path) = git_path(name) {
+            watch(&path);
         }
+    }
+    // A branch that is only in packed-refs has no file of its own until its
+    // next commit creates one, so watch the folder that will appear in.
+    if let Some(branch) = git(&root, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git_path(&branch)
+        && let Some(existing) = path.ancestors().find(|p| p.exists())
+    {
+        watch(existing);
     }
 
     let Some(commit) = git(&root, &["rev-parse", "HEAD"]) else {

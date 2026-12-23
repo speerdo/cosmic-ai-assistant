@@ -2,8 +2,8 @@
 # Build cosmo's .deb packages for Pop!_OS / Ubuntu (phase-8 §8.3).
 #
 #   packaging/build-deb              # release build, then package
-#   packaging/build-deb --no-build   # package what target/release has (it
-#                                    # must be a build of this commit)
+#   packaging/build-deb --no-build   # package what target/release has: only
+#                                    # a clean build of a clean checkout
 #
 # Writes to packaging/out/:
 #   cosmo_<ver>_amd64.deb         cosmod, cosmo, cosmo-overlay, the user unit
@@ -16,8 +16,9 @@
 #
 # <ver> is 0.1.0+git<commit count>.<short sha>-1, so apt sees a later commit as
 # an upgrade; with uncommitted changes, .dirty<time> is added. Without git it's
-# plain 0.1.0-1. out/cosmo.deb and out/cosmo-applet.deb link to the newest
-# build; older packages stay beside them.
+# plain 0.1.0-1, and an update needs apt's --reinstall. out/cosmo.deb and
+# out/cosmo-applet.deb link to the newest build; older packages stay beside
+# them.
 #
 # Models are never packaged: `cosmo models fetch` gets them per user.
 # Needs: dpkg-dev, cargo-about, and scripts/fetch-native run once.
@@ -36,7 +37,7 @@ build=1
 case "${1:-}" in
     --no-build) build=0 ;;
     "") ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
 for tool in dpkg-deb dpkg-shlibdeps; do
@@ -44,20 +45,26 @@ for tool in dpkg-deb dpkg-shlibdeps; do
 done
 
 # The commit, if this is cosmo's own checkout and not a tarball unpacked
-# inside some other repository.
+# inside some other repository, or a repository with no commits yet.
 COMMIT=unknown
+dirty=0
 if top="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)" \
-    && [[ "$(realpath "$top")" == "$(realpath "$ROOT")" ]]; then
-    COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+    && [[ "$(realpath "$top")" == "$(realpath "$ROOT")" ]] \
+    && head="$(git -C "$ROOT" rev-parse --quiet --verify HEAD)"; then
+    COMMIT="$head"
     VERSION+="+git$(git -C "$ROOT" rev-list --count HEAD).$(git -C "$ROOT" rev-parse --short HEAD)"
     if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
         # The time, so each dirty build upgrades the one before it.
         VERSION+=".dirty$(date -u +%Y%m%d%H%M%S)"
+        dirty=1
     fi
     if [[ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" == true ]]; then
         echo "warning: shallow clone, so the commit count in $VERSION is too low and apt may" >&2
         echo "  see this build as a downgrade; 'git fetch --unshallow' fixes it" >&2
     fi
+else
+    echo "warning: no git commit found, so the version stays $VERSION-1; to install this over" >&2
+    echo "  another $VERSION-1, use 'sudo apt install --reinstall'" >&2
 fi
 DEB_VERSION="${VERSION}-1"
 
@@ -66,10 +73,16 @@ if (( build )); then
     (cd "$ROOT" && cargo build --release --locked -p cosmo-daemon --features ears --bin cosmod \
         && cargo build --release --locked -p cosmo-cli -p cosmo-overlay -p cosmo-applet)
 fi
-# cosmod carries its commit (crates/cosmo-daemon/build.rs). A version naming
-# another one would hide an old build.
+# cosmod carries its commit (crates/cosmo-daemon/build.rs), so an old build
+# can't be packaged under this commit's version. The other three binaries
+# carry nothing to check.
 if [[ "$COMMIT" != unknown ]] && ! grep -aqF "$COMMIT" "$REL/cosmod"; then
     echo "target/release/cosmod isn't a build of $COMMIT; run without --no-build" >&2
+    exit 1
+fi
+# Nor can anyone tell whether a dirty build matches the checkout.
+if (( ! build )) && { (( dirty )) || { [[ "$COMMIT" != unknown ]] && grep -aqF "$COMMIT-dirty" "$REL/cosmod"; }; }; then
+    echo "--no-build needs a clean checkout and a cosmod built from one; run without --no-build" >&2
     exit 1
 fi
 "$PKG/check-deps" "$REL"
