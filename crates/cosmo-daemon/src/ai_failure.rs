@@ -54,6 +54,22 @@ impl Recovery {
         if let Some(p) = preset(provider) {
             self.failed.insert(p.name);
         }
+        // Only Http is built entirely from controlled transport diagnostics.
+        // Other variants can carry configuration, keyring or model text.
+        let safe_provider = preset(provider).map_or("unknown", |p| p.name);
+        let cause = match error {
+            ReasonError::Http(cause) => cause.as_str(),
+            ReasonError::Provider(_) => "provider error",
+            ReasonError::NoKey(_) => "key unavailable",
+            ReasonError::BadResponse(_) => "invalid response",
+            ReasonError::Config(_) => "invalid configuration",
+            ReasonError::UnknownTool(_) => "unknown tool",
+        };
+        let kind = match error {
+            ReasonError::Provider(kind) => Some(*kind),
+            _ => None,
+        };
+        tracing::warn!(provider = safe_provider, ?kind, cause, "AI turn failed");
         let previous = self
             .previous
             .as_ref()
@@ -69,7 +85,12 @@ fn explain(provider: &str, error: &ReasonError, previous: Option<&SwitchBack>) -
     let preset = preset(provider);
     // Only built-in names can become speech or shell instructions.
     let label = preset.map_or("The AI provider", |p| p.label);
-    let name = preset.map_or("", |p| p.name);
+    let Some(name) = preset.map(|p| p.name) else {
+        return (
+            "The AI provider is unknown.".into(),
+            "Choose a provider in the applet under Reasoning.".into(),
+        );
+    };
     let kind = match error {
         ReasonError::Provider(kind) => *kind,
         ReasonError::Http(_) => Failure::Unreachable,
@@ -161,6 +182,14 @@ mod tests {
                 .1
                 .contains("cosmo use anthropic")
         );
+    }
+
+    #[test]
+    fn unknown_provider_never_offers_an_incomplete_command() {
+        for failure in [Failure::MissingKey, Failure::RejectedKey] {
+            let (message, step) = explain("PRIVATE", &ReasonError::Provider(failure), None);
+            assert!(!message.contains("PRIVATE") && !step.contains("--provider"));
+        }
     }
 
     #[test]

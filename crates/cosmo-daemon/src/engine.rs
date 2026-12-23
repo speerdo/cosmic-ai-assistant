@@ -186,6 +186,40 @@ async fn local_ready(url: &str, model: &str) -> Result<(), String> {
     }
 }
 
+/// Shared with the asynchronous browser sign-in completion task.
+struct Reasoning {
+    /// Sanitized diagnostic, retained through local turns until success or a settings change.
+    recovery: Mutex<crate::ai_failure::Recovery>,
+    /// The reasoning client, created on the first reasoning turn (the key
+    /// is resolved then, not at start-up) and kept: its HTTP connection
+    /// stays warm instead of a TLS handshake per turn (phase-5 spec §5.2).
+    /// Async lock: held across the turn, so reasoning turns take turns.
+    reasoner: tokio::sync::Mutex<Option<cosmo_reason::Reasoner>>,
+    /// The last reasoning turn's usage, for `doctor`.
+    last_usage: Mutex<Option<cosmo_reason::TurnUsage>>,
+    /// The reasoning settings (provider, model, api_base, api_format):
+    /// switchable while running (`Command::ReasoningSet`), unlike the rest
+    /// of `cfg`. Everything reasoning reads them from here.
+    reasoning_cfg: Mutex<Config>,
+}
+
+impl Reasoning {
+    // Called under the reasoning lock, just like recording a turn's result.
+    // Keep failed providers excluded from switch-back advice until success.
+    fn clear_diagnostics(&self) {
+        self.recovery.lock().unwrap().last_failure = None;
+        *self.last_usage.lock().unwrap() = None;
+    }
+
+    async fn key_changed(&self, provider: &str) {
+        let mut slot = self.reasoner.lock().await;
+        if self.reasoning_cfg.lock().unwrap().provider == provider {
+            *slot = None;
+            self.clear_diagnostics();
+        }
+    }
+}
+
 pub struct Engine {
     cfg: Config,
     gate: Arc<Gate>,
@@ -226,19 +260,7 @@ pub struct Engine {
     reflex: OnceLock<crate::reflex::Reflex>,
     /// Numbers reflex tool calls for their events.
     reflex_calls: std::sync::atomic::AtomicU64,
-    /// Sanitized diagnostic, retained through local turns until AI succeeds.
-    recovery: Mutex<crate::ai_failure::Recovery>,
-    /// The reasoning client, created on the first reasoning turn (the key
-    /// is resolved then, not at start-up) and kept: its HTTP connection
-    /// stays warm instead of a TLS handshake per turn (phase-5 spec §5.2).
-    /// Async lock: held across the turn, so reasoning turns take turns.
-    reasoner: tokio::sync::Mutex<Option<cosmo_reason::Reasoner>>,
-    /// The last reasoning turn's usage, for `doctor`.
-    last_usage: Mutex<Option<cosmo_reason::TurnUsage>>,
-    /// The reasoning settings (provider, model, api_base, api_format):
-    /// switchable while running (`Command::ReasoningSet`), unlike the rest
-    /// of `cfg`. Everything reasoning reads them from here.
-    reasoning_cfg: Mutex<Config>,
+    ai: Arc<Reasoning>,
     /// Counts new turns (`barge_in`). A reasoning turn notes the count when
     /// it starts and gives up when it changes: the user has moved on, and
     /// the turn must not keep acting or hold the reasoner.
@@ -258,7 +280,12 @@ impl Engine {
             _ => LockMode::LogindHint,
         };
         Self {
-            reasoning_cfg: Mutex::new(cfg.clone()),
+            ai: Arc::new(Reasoning {
+                reasoning_cfg: Mutex::new(cfg.clone()),
+                recovery: Mutex::default(),
+                reasoner: tokio::sync::Mutex::new(None),
+                last_usage: Mutex::new(None),
+            }),
             barge: tokio::sync::watch::channel(0).0,
             sign_in: Mutex::new(None),
             lock_tracker: OnceLock::new(),
@@ -282,9 +309,6 @@ impl Engine {
             ears_absent: OnceLock::new(),
             reflex: OnceLock::new(),
             reflex_calls: std::sync::atomic::AtomicU64::new(0),
-            recovery: Mutex::default(),
-            reasoner: tokio::sync::Mutex::new(None),
-            last_usage: Mutex::new(None),
         }
     }
 
@@ -725,6 +749,10 @@ impl Engine {
                 self.set_reasoning(&provider, &model).await
             }
             Command::SignInStart { provider } => self.sign_in_start(&provider).await,
+            Command::KeyChanged { provider } => {
+                self.ai.key_changed(&provider).await;
+                Response::KeyStored { provider }
+            }
             Command::StoreKey { provider, key } => {
                 if cosmo_reason::provider::preset(&provider).is_none() {
                     return Response::Error {
@@ -733,7 +761,7 @@ impl Engine {
                 }
                 match cosmo_reason::secret::store_key(&provider, key.0.trim()).await {
                     Ok(()) => {
-                        self.key_changed(&provider).await;
+                        self.ai.key_changed(&provider).await;
                         Response::KeyStored { provider }
                     }
                     Err(e) => Response::Error {
@@ -757,7 +785,7 @@ impl Engine {
             Auth, Endpoint, PRESETS, anthropic_models, choices, list_models, local_models,
             runs_remotely,
         };
-        let rcfg = self.reasoning_cfg.lock().unwrap().clone();
+        let rcfg = self.ai.reasoning_cfg.lock().unwrap().clone();
         let model = Endpoint::resolve(&rcfg, None)
             .map(|e| e.model)
             .unwrap_or_default();
@@ -855,8 +883,8 @@ impl Engine {
         provider: &str,
         model: &str,
     ) -> Response {
-        let mut slot = self.reasoner.lock().await;
-        let old = self.reasoning_cfg.lock().unwrap().clone();
+        let mut slot = self.ai.reasoner.lock().await;
+        let old = self.ai.reasoning_cfg.lock().unwrap().clone();
         let same = old.provider == provider;
         let mut fields = vec![("provider", provider), ("model", model)];
         // Another provider: an endpoint or wire set for the old one would
@@ -866,16 +894,19 @@ impl Engine {
         }
         match cosmo_config::set_string_fields(path, &fields) {
             Ok(cfg) => {
-                *self.reasoning_cfg.lock().unwrap() = cfg;
+                if !same || old.model != cfg.model {
+                    self.ai.clear_diagnostics();
+                }
+                *self.ai.reasoning_cfg.lock().unwrap() = cfg;
                 *slot = None;
                 // The conversation so far belongs to the old model.
                 if !same {
-                    self.recovery.lock().unwrap().leaving(&old);
+                    self.ai.recovery.lock().unwrap().leaving(&old);
                     self.history.lock().unwrap().clear();
                 }
                 tracing::info!(provider, model, "reasoning switched");
                 let model = cosmo_reason::provider::Endpoint::resolve(
-                    &self.reasoning_cfg.lock().unwrap(),
+                    &self.ai.reasoning_cfg.lock().unwrap(),
                     None,
                 )
                 .map(|e| e.model)
@@ -888,14 +919,6 @@ impl Engine {
             Err(e) => Response::Error {
                 message: format!("couldn't update {}: {e}", path.display()),
             },
-        }
-    }
-
-    /// A key was stored, or the provider changed: the next turn builds a
-    /// fresh client.
-    async fn key_changed(&self, provider: &str) {
-        if self.reasoning_cfg.lock().unwrap().provider == provider {
-            *self.reasoner.lock().await = None;
         }
     }
 
@@ -919,10 +942,14 @@ impl Engine {
         };
         let events = self.events.clone();
         let name = provider.to_owned();
+        let ai = Arc::clone(&self.ai);
         let task = tokio::spawn(async move {
             let (ok, detail) = match pending.finish().await {
                 Ok(key) => match cosmo_reason::secret::store_key(&name, &key).await {
-                    Ok(()) => (true, format!("signed in to {name}")),
+                    Ok(()) => {
+                        ai.key_changed(&name).await;
+                        (true, format!("signed in to {name}"))
+                    }
                     Err(e) => (false, format!("signed in, but storing the key failed: {e}")),
                 },
                 Err(e) => (false, e.to_string()),
@@ -950,7 +977,7 @@ impl Engine {
             version: self.version.to_owned(),
             // Set by build.rs; absent in a build without git.
             commit: option_env!("COSMO_BUILD_COMMIT").map(str::to_owned),
-            last_ai_failure: self.recovery.lock().unwrap().last_failure.clone(),
+            last_ai_failure: self.ai.recovery.lock().unwrap().last_failure.clone(),
             pending_holds: self
                 .gate
                 .pending()
@@ -967,7 +994,7 @@ impl Engine {
     /// The last reasoning turn's token use and the server's rate limit
     /// (invariant #7), so they're visible without watching events.
     fn usage_check(&self) -> DoctorCheck {
-        if let Some(reason) = self.recovery.lock().unwrap().last_failure.clone() {
+        if let Some(reason) = self.ai.recovery.lock().unwrap().last_failure.clone() {
             return DoctorCheck {
                 name: "token use".into(),
                 ok: false,
@@ -975,7 +1002,7 @@ impl Engine {
                 detail: format!("Last AI failure — {reason}"),
             };
         }
-        let detail = match &*self.last_usage.lock().unwrap() {
+        let detail = match &*self.ai.last_usage.lock().unwrap() {
             None => "no reasoning turn yet (reflex commands use none)".to_owned(),
             Some(u) => {
                 let mut d = format!(
@@ -1063,7 +1090,7 @@ impl Engine {
             ),
         };
         // Key presence: the doctor's third distinct state set (plan §1.4).
-        let rcfg = self.reasoning_cfg.lock().unwrap().clone();
+        let rcfg = self.ai.reasoning_cfg.lock().unwrap().clone();
         let provider = &rcfg.provider;
         let needs_key = cosmo_reason::provider::preset(provider).is_none_or(|p| p.needs_key);
         let env_key = ["COSMO_API_KEY"]
@@ -1073,6 +1100,7 @@ impl Engine {
         // A reasoner exists only once its key resolved. Busy (mid-turn)
         // means it exists too.
         let key_loaded = self
+            .ai
             .reasoner
             .try_lock()
             .map(|slot| slot.is_some())
@@ -1248,7 +1276,15 @@ impl Engine {
         provider: &str,
         error: &cosmo_reason::ReasonError,
     ) -> TurnResult {
-        let (sentence, reason) = self.recovery.lock().unwrap().failure(provider, error);
+        let notice = self.ai.recovery.lock().unwrap().failure(provider, error);
+        self.report_failure(source, notice)
+    }
+
+    fn report_failure(
+        &self,
+        source: UtteranceSource,
+        (sentence, reason): (String, String),
+    ) -> TurnResult {
         self.set_state(State::Idle);
         let _ = self.events.send(Event::AiFailure {
             reason: reason.clone(),
@@ -1314,9 +1350,9 @@ impl Engine {
         // Key resolution is lazy (first reasoning turn) — a locked keyring
         // at boot must not have killed the daemon (plan §1.4). A failure
         // isn't kept: the next turn tries again.
-        let mut slot = self.reasoner.lock().await;
+        let mut slot = self.ai.reasoner.lock().await;
         if slot.is_none() {
-            let rcfg = self.reasoning_cfg.lock().unwrap().clone();
+            let rcfg = self.ai.reasoning_cfg.lock().unwrap().clone();
             let provider = rcfg.provider.clone();
             let key = ProviderKey::reasoning(&provider);
             match cosmo_reason::Reasoner::new(Arc::new(rcfg), &key) {
@@ -1376,11 +1412,19 @@ impl Engine {
         };
         let usage = reasoner.last_usage().clone();
         let provider = reasoner.endpoint().provider.name;
-        if outcome.is_ok() {
-            self.recovery.lock().unwrap().success(provider);
-        }
+        // Serialize the diagnostic with settings changes, then release the
+        // client before sending events, updating history or playing speech.
+        let outcome = {
+            let mut recovery = self.ai.recovery.lock().unwrap();
+            outcome
+                .inspect(|_| recovery.success(provider))
+                .map_err(|error| recovery.failure(provider, &error))
+        };
         if usage.requests > 0 {
-            *self.last_usage.lock().unwrap() = Some(usage.clone());
+            *self.ai.last_usage.lock().unwrap() = Some(usage.clone());
+        }
+        drop(slot);
+        if usage.requests > 0 {
             let _ = self.events.send(Event::Usage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
@@ -1446,7 +1490,7 @@ impl Engine {
                     held: self.pending_ipc_holds(),
                 }
             }
-            Err(e) => self.ai_failure(source, provider, &e),
+            Err(notice) => self.report_failure(source, notice),
         }
     }
 
@@ -1573,6 +1617,7 @@ mod tests {
         let mut engine =
             Engine::new(Default::default(), tokio::sync::broadcast::channel(8).0).await;
         engine
+            .ai
             .recovery
             .lock()
             .unwrap()
@@ -1620,6 +1665,8 @@ mod tests {
                 engine.set_reasoning_at(&path, provider, "").await,
                 Response::ReasoningSet { .. }
             ));
+            assert!(engine.status().last_ai_failure.is_none());
+            assert!(engine.usage_check().ok);
             let TurnResult::Failed { reason } = engine.ai_failure(
                 UtteranceSource::Typed,
                 provider,
@@ -1634,6 +1681,33 @@ mod tests {
             assert!(reason.contains("custom endpoint") && !reason.contains("private.invalid"));
             assert!(!reason.contains("cosmo use anthropic"));
         }
+        assert!(matches!(
+            engine
+                .set_reasoning_at(&path, "ollama", "example:blue")
+                .await,
+            Response::ReasoningSet { .. }
+        ));
+        assert!(engine.status().last_ai_failure.is_none());
+        assert!(engine.usage_check().ok);
+        let error = ReasonError::Provider(Failure::RejectedKey);
+        engine.ai_failure(UtteranceSource::Typed, "ollama", &error);
+        engine.ai.key_changed("openrouter").await;
+        assert!(engine.status().last_ai_failure.is_some());
+        assert!(!engine.usage_check().ok);
+        engine
+            .handle(super::Command::KeyChanged {
+                provider: "ollama".into(),
+            })
+            .await;
+        assert!(engine.status().last_ai_failure.is_none());
+        assert!(engine.usage_check().ok);
+        engine.set_reasoning_at(&path, "openai", "").await;
+        let TurnResult::Failed { reason } =
+            engine.ai_failure(UtteranceSource::Typed, "openai", &error)
+        else {
+            panic!()
+        };
+        assert!(reason.contains("cosmo use openrouter --model example/sky_blue-2.3:fast"));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

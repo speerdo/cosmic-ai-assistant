@@ -156,7 +156,7 @@ impl Reasoner {
             .user_agent(provider::user_agent())
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
-            .map_err(|_| ReasonError::Http("request failed".into()))?;
+            .map_err(|e| failure::transport("client setup", e))?;
         let session = format!(
             "cosmo-{}-{}",
             std::process::id(),
@@ -450,11 +450,11 @@ impl Reasoner {
             .await
             .map_err(|_| {
                 ReasonError::Http(format!(
-                    "the model did not respond within {} s",
+                    "first-byte timeout after {} s",
                     first_byte.as_secs_f32()
                 ))
             })?
-            .map_err(|_| ReasonError::Http("connection failed".into()))?;
+            .map_err(|e| failure::transport("request", e))?;
 
         // Rate-limit headers, every turn (invariant #7). The Authorization
         // header never reaches a log — we log only these response headers.
@@ -498,9 +498,13 @@ impl Reasoner {
                     &value,
                 )));
             }
-            let value = body
-                .map_err(|_| stalled(idle))?
-                .map_err(|_| ReasonError::BadResponse("invalid JSON".into()))?;
+            let value = body.map_err(|_| stalled(idle))?.map_err(|e| {
+                if e.is_body() || e.is_timeout() || !e.is_decode() {
+                    failure::transport("response body", e)
+                } else {
+                    ReasonError::BadResponse("invalid JSON".into())
+                }
+            })?;
             if let Some(kind) = Failure::embedded(&value) {
                 return Err(ReasonError::Provider(kind));
             }
@@ -530,7 +534,7 @@ impl Reasoner {
             let chunk = tokio::time::timeout(idle, response.chunk())
                 .await
                 .map_err(|_| stalled(idle))?
-                .map_err(|_| ReasonError::Http("stream interrupted".into()))?;
+                .map_err(|e| failure::transport("stream", e))?;
             let payloads = match &chunk {
                 Some(bytes) => decoder.push(bytes),
                 None => decoder.finish().into_iter().collect(),
@@ -555,7 +559,7 @@ impl Reasoner {
 /// The error for a response that started and then went quiet.
 fn stalled(idle: Duration) -> ReasonError {
     ReasonError::Http(format!(
-        "the model stopped responding (stalled for {} s)",
+        "the model stopped responding (stream timeout after {} s)",
         idle.as_secs_f32()
     ))
 }

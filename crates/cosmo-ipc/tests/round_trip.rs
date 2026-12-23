@@ -154,6 +154,9 @@ fn every_command_round_trips() {
     for cmd in [
         Command::Status,
         Command::Doctor,
+        Command::KeyChanged {
+            provider: "openai".into(),
+        },
         Command::Say {
             text: "run htop".into(),
         },
@@ -320,6 +323,7 @@ fn status_without_a_commit_still_reads() {
         panic!("not a status");
     };
     assert_eq!(status.commit, None);
+    assert_eq!(status.last_ai_failure, None);
 }
 
 /// The other direction: an old client reads a new daemon's status. `Old` is

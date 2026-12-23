@@ -74,3 +74,120 @@ impl Failure {
         }
     }
 }
+
+/// Never format a transport error, even after removing the URL. Its
+/// sources can contain hostnames, request fragments and certificate data.
+fn transport_cause(mut e: &(dyn std::error::Error + 'static)) -> &'static str {
+    use std::io::ErrorKind;
+    loop {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return match tls {
+                rustls::Error::InvalidCertificate(_) => "TLS certificate rejected",
+                rustls::Error::AlertReceived(_) => "TLS peer alert",
+                _ => "TLS protocol failure",
+            };
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "connection refused",
+                ErrorKind::ConnectionReset => return "connection reset",
+                ErrorKind::ConnectionAborted => return "connection aborted",
+                ErrorKind::TimedOut => return "I/O timeout",
+                ErrorKind::UnexpectedEof => return "unexpected EOF",
+                ErrorKind::NetworkUnreachable => return "network unreachable",
+                ErrorKind::HostUnreachable => return "host unreachable",
+                _ => {}
+            }
+            if let Some(inner) = io.get_ref() {
+                e = inner;
+                continue;
+            }
+        }
+        let Some(source) = e.source() else {
+            return "transport failure";
+        };
+        e = source;
+    }
+}
+
+pub(crate) fn transport(phase: &'static str, error: reqwest::Error) -> crate::ReasonError {
+    let error = error.without_url();
+    let cause = if error.is_dns() {
+        "DNS resolution failed"
+    } else if error.is_timeout() && error.is_connect() {
+        "connect timeout"
+    } else if error.is_timeout() {
+        "request timeout"
+    } else {
+        transport_cause(&error)
+    };
+    crate::ReasonError::Http(format!("{phase}: {cause}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_transport_errors_are_classified_without_source_text() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [
+            (ErrorKind::ConnectionRefused, "connection refused"),
+            (ErrorKind::ConnectionReset, "connection reset"),
+            (ErrorKind::TimedOut, "I/O timeout"),
+        ] {
+            let source = Error::new(kind, "PRIVATE");
+            assert_eq!(transport_cause(&Error::other(source)), expected);
+        }
+        let tls = rustls::Error::General("PRIVATE".into());
+        assert_eq!(transport_cause(&Error::other(tls)), "TLS protocol failure");
+    }
+
+    #[tokio::test]
+    async fn tls_failure_never_echoes_the_peer_or_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            let _ = peer.read(&mut buf).await.unwrap();
+            peer.write_all(b"HTTP/1.1 400 PRIVATE\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("https://{addr}/PRIVATE"))
+            .send()
+            .await
+            .unwrap_err();
+        let cause = transport("request", error).to_string();
+        assert!(
+            cause.contains("TLS") && !cause.contains("PRIVATE") && !cause.contains("127.0.0.1"),
+            "{cause}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_endpoint_is_diagnosable_and_private() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/PRIVATE"))
+            .send()
+            .await
+            .unwrap_err();
+        let error = transport("request", error);
+        assert_eq!(
+            error.to_string(),
+            "api request failed: request: connection refused"
+        );
+    }
+}

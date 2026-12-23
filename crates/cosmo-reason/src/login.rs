@@ -254,7 +254,7 @@ async fn exchange(login: &BrowserLogin, code: &str, pkce: &Pkce) -> Result<Strin
         }))
         .send()
         .await
-        .map_err(|e| LoginError::Exchange(e.to_string()))?;
+        .map_err(|e| LoginError::Exchange(e.without_url().to_string()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(LoginError::Exchange(format!("HTTP {status}")));
@@ -262,7 +262,7 @@ async fn exchange(login: &BrowserLogin, code: &str, pkce: &Pkce) -> Result<Strin
     let reply: Reply = resp
         .json()
         .await
-        .map_err(|e| LoginError::Exchange(format!("unexpected reply: {e}")))?;
+        .map_err(|e| LoginError::Exchange(format!("unexpected reply: {}", e.without_url())))?;
     if reply.key.trim().is_empty() {
         return Err(LoginError::Exchange("the reply had an empty key".into()));
     }

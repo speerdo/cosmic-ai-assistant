@@ -205,6 +205,19 @@ async fn bind_socket(path: &std::path::Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Old applets skip unknown subscription events but fail if one arrives
+/// on a request socket. Preserve all other events, including voice progress.
+async fn write_event(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    event: Event,
+    allow_failure: bool,
+) -> std::io::Result<()> {
+    if !allow_failure && matches!(event, Event::AiFailure { .. }) {
+        return Ok(());
+    }
+    write_msg(writer, &DaemonMessage::Event { event }).await
+}
+
 /// One client connection: newline-delimited JSON request/response plus a
 /// background task forwarding broadcast events.
 async fn serve(
@@ -214,12 +227,19 @@ async fn serve(
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
+    // Until we read a request or an explicit subscription, this could
+    // be an old one-shot client that cannot parse AiFailure.
+    let mut allow_failure = false;
 
     loop {
         tokio::select! {
+            biased;
             line = lines.next_line() => {
                 match line {
-                    Ok(Some(line)) if line.trim().is_empty() => continue,
+                    Ok(Some(line)) if line.trim().is_empty() => {
+                        allow_failure = true;
+                        continue;
+                    }
                     Ok(Some(line)) => {
                         match serde_json::from_str::<Request>(&line) {
                             Ok(req) => {
@@ -229,6 +249,7 @@ async fn serve(
                                 // command alone would hold every event until
                                 // after the response — which the CLI stops
                                 // reading at.
+                                allow_failure = matches!(req.cmd, cosmo_ipc::Command::Say { .. });
                                 let handling = engine.handle(req.cmd);
                                 tokio::pin!(handling);
                                 let response = loop {
@@ -236,7 +257,7 @@ async fn serve(
                                         response = &mut handling => break Some(response),
                                         event = events.recv() => match event {
                                             Ok(event) => {
-                                                if write_msg(&mut writer, &DaemonMessage::Event { event }).await.is_err() {
+                                                if write_event(&mut writer, event, allow_failure).await.is_err() {
                                                     break None;
                                                 }
                                             }
@@ -258,7 +279,7 @@ async fn serve(
                                 // final progress and "ready" lines to this.
                                 let mut dropped = false;
                                 while let Ok(event) = events.try_recv() {
-                                    if write_msg(&mut writer, &DaemonMessage::Event { event }).await.is_err() {
+                                    if write_event(&mut writer, event, allow_failure).await.is_err() {
                                         dropped = true;
                                         break;
                                     }
@@ -283,9 +304,7 @@ async fn serve(
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        let msg = DaemonMessage::Event { event };
-                        let out = serde_json::to_string(&msg).unwrap_or_default() + "\n";
-                        if writer.write_all(out.as_bytes()).await.is_err() {
+                        if write_event(&mut writer, event, allow_failure).await.is_err() {
                             break;
                         }
                     }
@@ -296,6 +315,76 @@ async fn serve(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmo_ipc::Command;
+
+    #[tokio::test]
+    async fn failure_notices_require_say_or_subscription_but_voice_events_always_flow() {
+        let request = |cmd| serde_json::to_string(&Request { id: 1, cmd }).unwrap() + "\n";
+        for (line, expect_failure) in [
+            (String::new(), false), // No request read yet.
+            ("\n".into(), true),    // Passive subscription.
+            (
+                request(Command::VoiceSet {
+                    provider: None,
+                    voice: "demo".into(),
+                }),
+                false,
+            ),
+            (request(Command::Status), false),
+            (
+                request(Command::Say {
+                    text: "test".into(),
+                }),
+                true,
+            ),
+        ] {
+            let (tx, events) = broadcast::channel(16);
+            let engine = Arc::new(engine::Engine::new(Default::default(), tx.clone()).await);
+            let (mut client, daemon) = UnixStream::pair().unwrap();
+            if !line.is_empty() {
+                client.write_all(line.as_bytes()).await.unwrap();
+                daemon.readable().await.unwrap();
+            }
+            tx.send(Event::AiFailure {
+                reason: "test".into(),
+            })
+            .unwrap();
+            tx.send(Event::VoiceCacheProgress {
+                provider: "fake".into(),
+                voice: "demo".into(),
+                done: 1,
+                total: 2,
+            })
+            .unwrap();
+            let task = tokio::spawn(serve(daemon, engine, events));
+            let mut lines = BufReader::new(client).lines();
+            if expect_failure {
+                assert!(
+                    lines
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .contains("ai_failure")
+                );
+            }
+            assert!(
+                lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("voice_cache_progress")
+            );
+            drop(lines);
+            task.await.unwrap();
         }
     }
 }
