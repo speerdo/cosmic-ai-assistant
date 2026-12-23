@@ -5,15 +5,19 @@ mod common;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Screen, window};
+use cosmo_audio::{AudioError, Clip, Outcome};
 use cosmo_daemon::engine::Engine;
+use cosmo_daemon::speech::SpeechSink;
 use cosmo_gate::{LockState, UtteranceSource};
 use cosmo_ipc::{Command, ConfirmOutcome, Event, Response, State, TurnResult};
 use cosmo_reason::tools::{ToolHost, function_schema};
+use cosmo_tts::{LatencyClass, Pcm, Registry, TtsError, Voice, VoiceProvider};
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -131,6 +135,8 @@ struct Tools {
     /// Makes `run_in_terminal` wait for `release`.
     slow: AtomicBool,
     release: Notify,
+    /// Makes `run_in_terminal` fail in a way nothing handles.
+    panics: AtomicBool,
     started: Notify,
 }
 
@@ -182,8 +188,50 @@ impl ToolHost for Tools {
             if name == "run_in_terminal" && self.slow.load(Ordering::SeqCst) {
                 self.release.notified().await;
             }
+            assert!(
+                !(name == "run_in_terminal" && self.panics.load(Ordering::SeqCst)),
+                "the tool host failed"
+            );
             format!("{name} finished")
         })
+    }
+}
+
+// --- speech ---
+
+/// Counts what is played.
+#[derive(Default)]
+struct Sink {
+    played: AtomicUsize,
+}
+
+impl SpeechSink for Sink {
+    fn play(&self, _: Clip) -> BoxFuture<'static, Result<Outcome, AudioError>> {
+        self.played.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(Outcome::Played) })
+    }
+
+    fn stop(&self) {}
+}
+
+/// A voice that synthesizes a short silence for anything.
+struct FakeVoice;
+
+impl VoiceProvider for FakeVoice {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn list_voices(&self) -> Vec<Voice> {
+        Vec::new()
+    }
+    fn synthesize(&self, _: &str, _: &str) -> BoxFuture<'_, Result<Pcm, TtsError>> {
+        Box::pin(async { Ok(Pcm::new(24_000, vec![0.0; 240])) })
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn latency_class(&self) -> LatencyClass {
+        LatencyClass::Fast
     }
 }
 
@@ -205,6 +253,10 @@ struct Rig {
 
 impl Rig {
     async fn new(steps: Vec<Step>) -> Self {
+        Self::with(steps, None).await
+    }
+
+    async fn with(steps: Vec<Step>, sink: Option<Arc<Sink>>) -> Self {
         let (base, requests) = fake_api(steps).await;
         let config = std::env::temp_dir().join(format!("cosmo-confirm-{}", std::process::id()));
         std::fs::create_dir_all(config.join("cosmo")).unwrap();
@@ -217,7 +269,16 @@ impl Rig {
             std::env::set_var("XDG_CONFIG_HOME", config);
         }
         let (tx, events) = broadcast::channel::<Event>(256);
-        let engine = Engine::new(cosmo_config::Config::default(), tx).await;
+        let mut cfg = cosmo_config::Config::default();
+        if sink.is_some() {
+            cfg.voice_provider = "fake".into();
+        }
+        let mut engine = Engine::new(cfg, tx).await;
+        if let Some(sink) = sink {
+            let mut voices = Registry::new();
+            voices.register("fake", |_| Ok(Box::new(FakeVoice)));
+            engine.attach_speech_with(voices, sink);
+        }
         let tools = Arc::new(Tools::default());
         engine.attach_tools(Arc::clone(&tools) as Arc<dyn ToolHost>, 1);
         let engine = engine.shared();
@@ -290,6 +351,16 @@ impl Rig {
             Response::Status(s) => s.state,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Wait for the daemon to come to rest: a notice stays up for a moment.
+    async fn rests(&self) {
+        within(async {
+            while self.state().await != State::Idle {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     /// The last tool result the model was sent in request `n`.
@@ -748,4 +819,133 @@ async fn confirming_from_cosmos_own_pane_is_refused_and_the_hold_kept() {
     rig.screen.pane.lock().unwrap().command = "bash".into();
     assert!(!ran(&rig.confirm(&token).await));
     assert_eq!(rig.tools.ran(), ["run_in_terminal"]);
+}
+
+// --- from review ---
+
+/// A call refused for claiming approval, then asked for properly and
+/// approved, did run: the reply mustn't say it didn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_is_forgotten_once_that_call_is_asked_for_properly() {
+    let _turn = exclusive().await;
+    let claims = |call| Some(("Confirmed, proceeding.", vec![call]));
+    let mut rig = Rig::new(vec![
+        claims(reboot()),
+        calls(&[reboot()]),
+        says("All done."),
+    ])
+    .await;
+    rig.turn("reboot the machine").await;
+    let token = rig.token();
+    rig.forget_events();
+    assert!(ran(&rig.confirm(&token).await));
+    assert_eq!(rig.reply().await, "All done.");
+
+    // Only that exact call: another one that was refused still hasn't run.
+    let other = ("run_in_terminal", json!({"command": "systemctl poweroff"}));
+    let mut rig = Rig::new(vec![claims(other), calls(&[reboot()]), says("All done.")]).await;
+    rig.turn("reboot the machine").await;
+    let token = rig.token();
+    rig.forget_events();
+    assert!(ran(&rig.confirm(&token).await));
+    let reply = rig.reply().await;
+    assert!(reply.contains("I didn't run run in terminal"), "{reply}");
+}
+
+/// Approving a call whose target couldn't be read would always fail, so the
+/// user isn't asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_could_never_run_is_not_offered_for_approval() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Right.")]).await;
+    *rig.screen.pane_unreadable.lock().unwrap() = true;
+    let result = rig.turn("reboot the machine").await;
+    let told = "I can't run that: I couldn't tell what it would act on (tmux didn't answer).";
+    assert!(
+        matches!(&result, TurnResult::Completed { reply, held } if reply == told && held.is_empty()),
+        "{result:?}"
+    );
+    assert_eq!(rig.reply().await, told);
+    assert!(rig.engine.gate().pending().is_empty());
+    assert!(rig.tools.ran().is_empty());
+    rig.rests().await;
+    while let Ok(event) = rig.events.try_recv() {
+        assert!(!matches!(event, Event::Held { .. }), "{event:?}");
+    }
+
+    // The history says so too, and the next request is well formed.
+    rig.turn("why not").await;
+    assert!(
+        rig.tool_result(1).starts_with("NOT RUN"),
+        "{}",
+        rig.tool_result(1)
+    );
+    let requests = rig.requests.lock().unwrap();
+    let sent = requests[1]["messages"].as_array().unwrap();
+    let before_last = &sent[sent.len() - 2];
+    assert_eq!(before_last["role"], "assistant");
+    assert_eq!(before_last["content"], told);
+}
+
+/// If running it fails in a way nothing handles, the call may have started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_while_running_leaves_the_outcome_unknown() {
+    let _turn = exclusive().await;
+    let mut rig = Rig::new(vec![calls(&[reboot()]), says("Right.")]).await;
+    rig.turn("reboot the machine").await;
+    let token = rig.token();
+    rig.forget_events();
+    rig.tools.panics.store(true, Ordering::SeqCst);
+
+    let response = rig.confirm(&token).await;
+    let message = refused(&response);
+    assert!(message.starts_with("outcome unknown"), "{message}");
+    let summary = rig
+        .event(|e| match e {
+            Event::HoldResolved { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(summary.starts_with("outcome unknown"), "{summary}");
+    rig.rests().await;
+
+    rig.turn("did it restart").await;
+    assert!(
+        rig.tool_result(1)
+            .starts_with("INTERRUPTED: outcome unknown"),
+        "{}",
+        rig.tool_result(1)
+    );
+}
+
+/// What Cosmo has to say for itself follows how the request was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_request_is_not_answered_aloud_after_a_provider_switch() {
+    let _turn = exclusive().await;
+    for (source, spoken) in [
+        (UtteranceSource::Typed, false),
+        (UtteranceSource::KeyHeld, true),
+    ] {
+        let sink = Arc::new(Sink::default());
+        let mut rig = Rig::with(vec![calls(&[reboot()])], Some(Arc::clone(&sink))).await;
+        within(rig.engine.utterance("reboot the machine".into(), source)).await;
+        let token = rig.token();
+        let switched = rig
+            .engine
+            .handle(Command::ReasoningSet {
+                provider: "openrouter".into(),
+                model: String::new(),
+            })
+            .await;
+        assert!(matches!(switched, Response::ReasoningSet { .. }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.forget_events();
+        let before = sink.played.load(Ordering::SeqCst);
+
+        assert!(!ran(&rig.confirm(&token).await));
+        assert!(rig.reply().await.contains("The AI provider changed"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = sink.played.load(Ordering::SeqCst);
+        assert_eq!(after > before, spoken, "{source:?}: {before} then {after}");
+    }
 }

@@ -202,6 +202,8 @@ enum Approval {
     Ran { summary: String, continues: bool },
     /// It didn't, and this says why.
     NotRun(String),
+    /// Running it failed in a way that doesn't say whether it ran.
+    Unknown(String),
 }
 
 /// The least time a task carrying on is given, however little it had left.
@@ -1773,6 +1775,7 @@ impl Engine {
                         }
                     }
                     Approval::NotRun(why) => failed(&format!("not run: {why}")),
+                    Approval::Unknown(why) => failed(&why),
                 };
             }
             _ => {}
@@ -1933,7 +1936,7 @@ impl Engine {
                     let target = task
                         .run(true, self.observe(&parked.tool, &parked.args))
                         .await
-                        .unwrap_or_else(|_| Err("the task was cut off".into()));
+                        .unwrap_or_else(|why| Err(cut_short(why)));
                     Some(HeldCall {
                         target,
                         task: Some(Unfinished {
@@ -1996,6 +1999,19 @@ impl Engine {
             Err(why) => Some(*why),
             Ok(_) => task.superseded(),
         };
+        // A hold that could never run: approving it would only fail, so the
+        // user is told now and not asked.
+        let unreadable = match (&held, cut) {
+            (
+                Some(HeldCall {
+                    target: Err(why), ..
+                }),
+                None,
+            ) => Some(format!(
+                "I can't run that: I couldn't tell what it would act on ({why})."
+            )),
+            _ => None,
+        };
         // A task that was cut off isn't the provider failing.
         let notice = {
             let mut recovery = self.ai.recovery.lock().unwrap();
@@ -2022,6 +2038,15 @@ impl Engine {
                     "NOT RUN: the held action was cancelled.",
                 );
             }
+            Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })) if unreadable.is_some() => {
+                self.gate.reject(token);
+                history::settle_held(
+                    &mut history,
+                    token,
+                    "NOT RUN: it couldn't be told what the call would act on.",
+                );
+                history.push(serde_json::json!({"role": "assistant", "content": unreadable}));
+            }
             Ok(_) => {}
         }
         // A reply or an error can leave a call unanswered, which every
@@ -2037,8 +2062,8 @@ impl Engine {
             hist.drain(0..tail_from);
         }
         // Kept before the history is visible to a confirmation.
-        if let (None, Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })), Some(held)) =
-            (cut, &outcome, held)
+        if let (None, None, Ok(Ok(cosmo_reason::ToolOutcome::Held { token, .. })), Some(held)) =
+            (cut, &unreadable, &outcome, held)
         {
             self.held.lock().unwrap().insert(token.clone(), held);
         }
@@ -2061,7 +2086,12 @@ impl Engine {
         let streamed = spoken.is_some();
         let cut_short = spoken.as_ref().is_some_and(SpeechStream::superseded);
         drop(working);
+        // Aloud only for a request that wasn't typed, after the model's words.
+        let aloud = streamed && source != UtteranceSource::Typed;
         if let Some(stream) = spoken {
+            if let Some(told) = unreadable.as_ref().filter(|_| aloud) {
+                stream.push(&format!(" {told}"));
+            }
             stream.finish();
         }
         let outcome = match (cut, outcome) {
@@ -2089,6 +2119,18 @@ impl Engine {
                 }
                 cosmo_ipc::TurnResult::Completed {
                     reply,
+                    held: self.pending_ipc_holds(),
+                }
+            }
+            Ok(cosmo_reason::ToolOutcome::Held { .. }) if unreadable.is_some() => {
+                let told = unreadable.expect("checked by the guard");
+                if aloud {
+                    let _ = self.events.send(Event::Reply { text: told.clone() });
+                } else {
+                    self.show(&told);
+                }
+                cosmo_ipc::TurnResult::Completed {
+                    reply: told,
                     held: self.pending_ipc_holds(),
                 }
             }
@@ -2185,6 +2227,7 @@ impl Engine {
                 Approval::NotRun(why) => Response::Error {
                     message: format!("not run: {why}"),
                 },
+                Approval::Unknown(message) => Response::Error { message },
             },
             ConfirmResult::Unknown | ConfirmResult::NonePending => Response::Confirm {
                 outcome: IpcConfirmOutcome::Unknown,
@@ -2211,12 +2254,35 @@ impl Engine {
     /// away (Ctrl-C on `cosmo confirm`) takes neither the action nor the task
     /// with it.
     async fn approve(&self, parked: ParkedCall, task: Task) -> Approval {
-        match self.myself.get().and_then(Weak::upgrade) {
-            Some(engine) => tokio::spawn(async move { engine.run_confirmed(parked, task).await })
-                .await
-                .unwrap_or_else(|_| Approval::NotRun("Cosmo failed while running it".into())),
-            None => self.run_confirmed(parked, task).await,
+        let Some(engine) = self.myself.get().and_then(Weak::upgrade) else {
+            return self.run_confirmed(parked, task).await;
+        };
+        let token = parked.token.clone();
+        match tokio::spawn(async move { engine.run_confirmed(parked, task).await }).await {
+            Ok(approval) => approval,
+            Err(error) => self.outcome_unknown(&token, &error),
         }
+    }
+
+    /// The approved call's task failed: it may or may not have run. Say that,
+    /// and close what it left open.
+    fn outcome_unknown(&self, token: &str, error: &tokio::task::JoinError) -> Approval {
+        tracing::error!(%error, "a confirmed call failed");
+        const UNKNOWN: &str = "outcome unknown: Cosmo failed while running it";
+        self.waiting.lock().unwrap().remove(token);
+        let _commit = self.tasks.commit();
+        self.settle_hold(
+            token,
+            "INTERRUPTED: outcome unknown. Cosmo failed while running it.",
+        );
+        let _ = self.events.send(Event::HoldResolved {
+            token: token.to_owned(),
+            executed: true,
+            summary: UNKNOWN.into(),
+        });
+        self.settle_state();
+        self.show("I don't know whether that ran: something failed. Please check.");
+        Approval::Unknown(UNKNOWN.into())
     }
 
     /// Check an approved call once more, run it, and start the rest of its
@@ -2279,9 +2345,9 @@ impl Engine {
         let engine = self.myself.get().and_then(Weak::upgrade);
         let why_not = next.as_ref().and_then(|next| {
             if self.provider_now().as_ref() != Some(&next.provider) {
-                Some(PROVIDER_CHANGED)
+                Some((next.source, PROVIDER_CHANGED))
             } else if !in_history {
-                Some(DROPPED)
+                Some((next.source, DROPPED))
             } else {
                 None
             }
@@ -2313,9 +2379,9 @@ impl Engine {
         drop(commit);
         match (why_not, outcome) {
             _ if task.stopped() => {}
-            (Some(why_not), _) => {
+            (Some((source, why_not)), _) => {
                 self.settle_state();
-                self.tell(UtteranceSource::KeyHeld, why_not);
+                self.tell(source, why_not);
             }
             (None, Err(Interruption::TooLong)) => {
                 let _commit = self.tasks.commit();

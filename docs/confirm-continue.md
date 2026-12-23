@@ -19,7 +19,9 @@ run afterwards and `cosmo confirm` answers "no pending hold".
 ## The check before the call
 
 Recorded at the hold and compared just before the call. On any difference, or
-if it can't be read, the call doesn't run and the user is told why.
+if it can't be read, the call doesn't run and the user is told why. If it
+can't be read when the call is held, approving it could only fail, so the hold
+is cancelled at once and the user is told, not asked.
 
 | Held call | What must not have changed | Not checked |
 | --- | --- | --- |
@@ -32,8 +34,8 @@ Content inside a window can change under the same title (a moved button,
 another text field); seeing that needs CAA-8 and CAA-9. Position and size come
 from COSMIC's toplevel protocol: a compositor that doesn't report them leaves
 a moved window unnoticed. A terminal named by `tty`, `terminal_pid`,
-`terminal_command` or `terminal_cwd` can't be checked, so that call doesn't
-run.
+`terminal_command` or `terminal_cwd` can't be checked, so that call is never
+offered for approval.
 
 Also at that moment: a locked screen runs nothing, the gate's verdict is taken
 again (so screen tools need an unlocked screen), and a hold past 120 s is
@@ -78,7 +80,8 @@ The task ends after the action, and the user is told, when:
 It also ends, as any task does, on Stop or a new instruction.
 
 If the model request after the action fails, the failure notice adds that the
-action had already run and couldn't be checked.
+action had already run and couldn't be checked. If Cosmo itself fails while
+running an approved call, it says the outcome is unknown.
 
 The prompt says to claim success only when a tool result shows it, and
 otherwise to say it ran and couldn't be checked. That is an instruction to the
@@ -91,4 +94,5 @@ a new token. An approval removes one token, and what runs is the stored
 arguments, never a new message from the model (`one_approval_runs_one_call`).
 
 A risky call whose response also says it was "confirmed" or is "proceeding" is
-refused, not held, as before. The user is told at the end of the reply.
+refused, not held, as before. The user is told at the end of the reply, unless
+that exact call was held or run later in the task.

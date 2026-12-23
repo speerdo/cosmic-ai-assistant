@@ -356,7 +356,7 @@ impl Reasoner {
                             let escalated = gate.same_response_verdict(text, v);
                             // The user hears of that one: the model may not say.
                             if escalated == Verdict::Deny && v != Verdict::Deny {
-                                progress.refused.push(name.clone());
+                                progress.refused.push((name.clone(), args.clone()));
                             }
                             escalated
                         };
@@ -371,6 +371,7 @@ impl Reasoner {
                                 let tool_span =
                                     tracing::info_span!("tool", tool = %name, held = true);
                                 let _t = tool_span.enter();
+                                progress.not_refused(&name, &args);
                                 let token = gate.park(&name, args.clone(), name.to_string());
                                 history.push(tool_result(&call_id, &history::held(&token)));
                                 held = Some(ToolOutcome::Held {
@@ -396,6 +397,7 @@ impl Reasoner {
                                 ));
                             }
                             Verdict::Allow => {
+                                progress.not_refused(&name, &args);
                                 let result = {
                                     let tool_span = tracing::info_span!("tool", tool = %name);
                                     let _t = tool_span.enter();
@@ -656,19 +658,28 @@ pub struct Progress {
     rounds: usize,
     /// How often each exact call has run.
     seen: std::collections::HashMap<String, usize>,
-    /// Tools refused because the response asking for them also said they
-    /// were approved.
-    refused: Vec<String>,
+    /// Calls (tool and arguments) refused because the response asking for
+    /// them also said they were approved, and not held or run since.
+    refused: Vec<(String, Value)>,
 }
 
 impl Progress {
+    /// This exact call is now held or run: it wasn't left undone.
+    fn not_refused(&mut self, name: &str, args: &Value) {
+        self.refused.retain(|(n, a)| n != name || a != args);
+    }
+
     /// Say at the end of `reply` what was refused that way, so a task never
     /// goes quiet about it.
     fn tell_refused(&self, reply: &mut String, on_text: &(dyn Fn(&str) + Send + Sync)) {
         if self.refused.is_empty() {
             return;
         }
-        let mut names: Vec<String> = self.refused.iter().map(|n| n.replace('_', " ")).collect();
+        let mut names: Vec<String> = self
+            .refused
+            .iter()
+            .map(|(name, _)| name.replace('_', " "))
+            .collect();
         names.dedup();
         let said = format!(
             " I didn't run {}: the request came with words saying it was already \
