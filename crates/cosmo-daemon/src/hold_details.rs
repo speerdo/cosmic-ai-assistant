@@ -40,8 +40,9 @@ pub(crate) fn describe(tool: &str, args: &Value) -> HoldDetails {
     others.sort_by_key(|(key, _)| *key);
     let others: Vec<String> = others
         .into_iter()
-        // JSON, so a value can't pass for the next argument.
-        .map(|(key, value)| visible(&format!("{key}: {value}")))
+        // Values are JSON, and so is any name but a plain one, so neither can
+        // pass for the next argument.
+        .map(|(key, value)| visible(&format!("{}: {value}", name(key))))
         .collect();
     if !others.is_empty() {
         line.push_str(&format!(" ({})", others.join(", ")));
@@ -61,13 +62,40 @@ pub(crate) fn describe(tool: &str, args: &Value) -> HoldDetails {
     HoldDetails(line)
 }
 
+/// An argument's name as the line shows it: as it is if it can't be mistaken
+/// for anything else, in JSON quotes otherwise.
+fn name(key: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !key.is_empty() && key.chars().all(plain) {
+        key.to_owned()
+    } else {
+        Value::from(key).to_string()
+    }
+}
+
+/// The fewest spaces in a row that are counted rather than shown.
+const SPACE_RUN: usize = 4;
+
 /// `text` with everything that could disguise it written out in `⟨…⟩`: line
 /// breaks, control characters (so terminal escape codes), characters that
-/// reverse text direction, and others that take no visible space.
+/// reverse text direction, others that take no visible space, and runs of
+/// spaces long enough to push what follows out of sight.
 pub(crate) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            ' ' => {
+                let mut run = 1;
+                while chars.next_if_eq(&' ').is_some() {
+                    run += 1;
+                }
+                if run < SPACE_RUN {
+                    out.extend(std::iter::repeat_n(' ', run));
+                } else {
+                    out.push_str(&format!("⟨{run} spaces⟩"));
+                }
+            }
             '\n' => out.push_str("⟨newline⟩"),
             '\r' => out.push_str("⟨return⟩"),
             '\t' => out.push_str("⟨tab⟩"),
@@ -218,6 +246,43 @@ mod tests {
         let command = r#"find . -name '*.log' -exec rm {} \; && echo "café, 東京, שלום, हिन्दी ❤️""#;
         assert_eq!(visible(command), command);
         assert_eq!(visible("<b>not markup</b>"), "<b>not markup</b>");
+    }
+
+    /// Padding with spaces would push the rest of a command off the card or
+    /// out of a notification.
+    #[test]
+    fn long_runs_of_spaces_are_counted() {
+        assert_eq!(visible("a   b"), "a   b");
+        assert_eq!(visible("a    b"), "a⟨4 spaces⟩b");
+        let command = format!("echo safe;{}rm notes.txt{}", " ".repeat(200), " ".repeat(5));
+        assert_eq!(
+            said("run_in_terminal", json!({"command": command})),
+            "Run in the terminal: echo safe;⟨200 spaces⟩rm notes.txt⟨5 spaces⟩"
+        );
+        // In another argument, and in the tool's name.
+        assert_eq!(
+            said("odd      tool", json!({"name": "OK      x"})),
+            r#"odd⟨6 spaces⟩tool (name: "OK⟨6 spaces⟩x")"#
+        );
+    }
+
+    #[test]
+    fn an_argument_name_cannot_fake_a_second_argument() {
+        for (name, shown) in [
+            ("x: 1, y", r#""x: 1, y""#),
+            ("a): ls #", r#""a): ls #""#),
+            (r#"a": 1, "b"#, r#""a\": 1, \"b""#),
+            ("", r#""""#),
+            ("é", r#""é""#),
+            ("Window-id_2", "Window-id_2"),
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert(name.into(), json!(2));
+            assert_eq!(
+                said("click", Value::Object(args)),
+                format!("Click ({shown}: 2)")
+            );
+        }
     }
 
     /// Nothing written in an argument can pass for an escape or for another

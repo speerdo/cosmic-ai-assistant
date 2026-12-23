@@ -23,7 +23,7 @@ use cosmic::iced::{Alignment, Length, Subscription, window};
 use cosmic::widget::{self, button, container, text};
 use cosmic::{Element, Task};
 use cosmo_ipc::State;
-use cosmo_overlay::view::{View, WAVE_POINTS, apply_burst, shown_details};
+use cosmo_overlay::view::{View, WAVE_POINTS, apply_burst, more_waiting, shown_details};
 use libcosmic as cosmic;
 
 const WIDTH: u32 = 560;
@@ -332,6 +332,9 @@ fn card(v: &View) -> Element<'_, Message> {
                     .wrapping(Wrapping::WordOrGlyph),
             );
         }
+    }
+    if let Some(more) = more_waiting(&v.holds) {
+        column = column.push(text::body(more).width(Length::Fill));
     }
     container(column)
         .padding(16)
