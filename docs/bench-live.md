@@ -24,7 +24,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 
 - **Any route counts.** If Cosmo saves the note through the terminal, that's a success. Record which tools it used.
 - **Expect failures on the baseline.** COSMIC apps have no accessibility tree and Cosmo can't see the screen yet, so reading a value may score zero. Report that as it is; don't make the task easier.
-- **Bench Notes and Bench Orders** are two small libcosmic windows built for this, with their own app ids and desktop entries. They hold only made-up content and report their state to the harness over a private pipe or socket that Cosmo isn't told about. Real apps aren't used, because they can reopen the user's own documents.
+- **Bench Notes and Bench Orders** are two small libcosmic windows built for this, with their own app ids and desktop entries. Bench Notes has its own file name field and Save button, which writes to the bench folder, so saving never opens a file dialog. They hold only made-up content and report their state to the harness over a private pipe or socket that Cosmo isn't told about. Real apps aren't used, because they can reopen the user's own documents.
 
 ## A run
 
@@ -37,7 +37,15 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 
 `click`, `press_key`, `type_text`, `set_value`, `drag`, `perform_action` and `clipboard_get` are held for the user, so most tasks will ask.
 
-- The harness stands in for the user. It approves a hold only if the hold's `details` text matches an allowed action for that task, acting on a bench window or the bench folder, and a bench window has focus if the call goes to the focused window. It cancels everything else and records it.
+- The harness stands in for the user. One rule covers all four tasks: **it approves input that can only reach a bench window, whatever the content.** Whether the content was right is for the success check, so a wrong value shows up as a wrong result and not as a refusal.
+- It reads `details` back into the verb and its arguments, using the format in `hold_details.rs`. If rendering them again doesn't give exactly the same line, or the tool or an argument name is unknown, it refuses.
+- **Where the input goes:** a window named in the arguments must be a bench window. If no window is named, a bench window must have focus at the moment of approval. Arguments that name a terminal are refused.
+- `type_text`, `set_value`: any text without a control character.
+- `press_key`: any key or combination without Super or Alt, and no function, Print Screen or media keys, because the compositor takes those.
+- `click`, `scroll`, `perform_action`: approved under the rule above. Pointer coordinates also need a named bench window. `drag` can't name a window, so it's refused.
+- `clipboard_get`: approved in the copy task only. The harness puts its own text on the clipboard before each attempt.
+- Everything else is refused, including every held terminal command. The gate already lets ordinary commands such as `printf … > file` run unheld.
+- Refusals are cancelled, recorded with the reason, and counted apart: "no window named" isn't the same as "named a window outside the bench".
 - If the build sends no `details`, it approves nothing and stops the run with a clear message.
 - Time from the hold to the harness's answer is human wait. Leave it out of the task time and report it on its own.
 - On the baseline a hold ends the task. If the result isn't there after the approved action, the attempt failed as "stopped after approval". That is the gap PR #10 is meant to close.
@@ -47,10 +55,15 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 `dictate` types into the focused window without asking, and `run_in_terminal` runs ordinary commands without asking. So:
 
 - Build the bench `cosmod` without the `ears` and `speech` features: no microphone, no trigger key, no sound.
-- Give it its own socket, config, state, tmux session and notes. The installed Cosmo, its config and its history stay untouched. One known trap: the socket and `lock.rs`'s uid lookup both come from `XDG_RUNTIME_DIR`. If a private runtime directory is used, its last part must still be the uid, and Wayland needs an absolute path.
+- **Run `cosmod` and everything it starts inside bubblewrap.** The file system is read-only, the home folder is replaced by an empty private one, and only the bench folder can be written. The desktop agent, the bench programs and the devices they need are added back, read-only where possible. This keeps an ordinary terminal command away from the user's files, even by absolute path. It's a guard against accidents, not a security boundary: the session bus is still reachable.
+- Give it its own process namespace. The tmux server and launched apps leave `cosmod`'s process group, so killing the group would miss them; ending the namespace stops them all.
+- If bubblewrap is missing or can't start on the machine, refuse to run. There's no unsandboxed fallback.
+- Give it its own socket, config, state and notes. The installed Cosmo, its config and its history stay untouched. The socket and `lock.rs`'s uid lookup both come from `XDG_RUNTIME_DIR`, so its last part must still be the uid. Only the sockets that `cosmod` and the desktop agent need are added to the private one.
+- `tmux -S cosmo` is a socket path relative to the working directory, so a private working directory is enough to separate it.
+- Start it from a short list of environment variables. `COSMO_API_KEY`, `OPENAI_API_KEY` and `COSMO_API_BASE` are never passed on.
 - The harness never reads, prints or stores an API key. `cosmod` gets its own from the Secret Service, as usual.
 - Refuse to start if a window that isn't a bench window is open, unless its app id was allowed on the command line. Never print window titles.
-- Watch focus throughout. If a window that isn't a bench window or one Cosmo opened in this attempt gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run.
+- Watch focus throughout. If a window that isn't a bench window or one Cosmo opened in this attempt gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run. Do the same if the focus feed is lost. No focused window at all is normal, for example before the first one opens: it doesn't stop the run, but nothing that needs focus is approved. Input can land before the compositor reports a change, so record the time from the event to the kill.
 - Any key press or click by the user can't be told apart reliably, so say at the start: hands off until it finishes, and Ctrl-C stops everything.
 - The run replaces the clipboard. Say so before starting, and clear it at the end.
 - Close only windows that were opened during the attempt. If one won't close, stop the run.
@@ -83,3 +96,71 @@ The raw log (requests, replies, tool arguments) can name real windows, so it sta
 ## Running it
 
 Satchel runs it on the laptop at a time agreed with the user, never before. First one group per task as a trial, then the full baseline. Nothing is installed: the bench builds run from their own folder.
+
+### Laptop trial
+
+Build the two fixture modes and the focus feed from this checkout. Build
+the daemon in a separate, clean checkout of the exact commit being tested.
+Use a private Cargo target directory for each checkout and a core daemon
+build with no speech or ears features.
+
+```sh
+cargo build -p cosmo-overlay --example bench_windows
+cargo build -p cosmo-focus --example bench_focus
+
+# In the checkout of the daemon build being measured
+cargo build -p cosmo-daemon --bin cosmod --no-default-features
+```
+
+Run from the unlocked COSMIC session. The harness requires Python 3.10+
+and the system `bwrap`, `loginctl`, `gdbus`, `wl-copy` and `tmux`
+commands. Supply the installed computer-use-linux v0.5.0 executable.
+If the agent is an npm launcher and Node is not adjacent to the install
+or on PATH, give its executable with `--node`. Use a short, new output
+path so the private daemon socket fits the Unix pathname limit.
+
+```sh
+scripts/bench-live run --cosmod "$daemon_binary" \
+  --windows target/debug/examples/bench_windows \
+  --focus target/debug/examples/bench_focus \
+  --agent "$desktop_agent" \
+  --provider "$provider" --model "$model" --cosmic-version "$cosmic_version" \
+  --seed 5 --groups 1 --allow-app com.system76.CosmicTerm \
+  --output /tmp/caa5-trial
+```
+
+The command above allows the existing terminal window at startup. It
+cannot take focus during a timed attempt. Close all other non-benchmark
+windows or explicitly allow their app ids. Before the first request the
+runner opens a synthetic fixture and waits for the compositor to report
+it focused. Keep hands off after start. Ctrl-C ends the active sandbox.
+
+For the full baseline use `--groups 5` and a new output path. To resume,
+rerun the same command with `--resume`. A completed group is checkpointed
+in `summary.json`; a group interrupted mid-run is repeated. Only share
+`summary.json`. The daemon log, wire log and tool observer log remain
+under the private run directory. Failed attempts with a reply have
+`review_claim: true` for manual review of any success claim.
+
+```sh
+scripts/bench-live compare "$baseline/summary.json" "$candidate/summary.json"
+python3 -B -m unittest discover -s scripts/cosmo_bench
+```
+
+Compare output pairs the same task, group and attempt. A negative
+latency delta is faster. Start and end times exclude waits for the
+harness to resolve a hold. The first action uses the earliest approved
+hold, non-reading desktop agent call, tmux `send-keys`, fixture
+activation or opening, or fixture content change. A successful attempt
+without any of these signals has no first-action sample. Model rounds
+count the daemon's `cosmo_reason` response log entries. Token counts come
+from IPC usage. Tool counts cover desktop agent calls and terminal
+`send-keys`; native daemon tools may have no observable call event.
+
+Window position is unavailable from the v0.5.0 agent's COSMIC helper, so
+the runner refuses coordinate actions that it cannot confine to a
+fixture. It also refuses cached accessibility-element calls when it
+cannot tie their target to a fixture. These refusals have their own
+reasons. An attempt stops on activation of a non-fixture window even if
+that window opened during the attempt, since the compositor feed cannot
+prove that Cosmo owns the new window.
