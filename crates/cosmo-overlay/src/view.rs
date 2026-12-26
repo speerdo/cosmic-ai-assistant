@@ -6,7 +6,7 @@
 //! nothing on screen costs no frame, and the surface redraws at most once
 //! per burst.
 
-use cosmo_ipc::{Event, State};
+use cosmo_ipc::{Event, HoldDetails, State};
 
 /// How many level readings the waveform shows (newest last).
 pub const WAVE_POINTS: usize = 48;
@@ -17,6 +17,34 @@ pub struct Hold {
     pub token: String,
     /// In plain words.
     pub action: String,
+    /// What will run, spelled out by the daemon.
+    pub details: Option<HoldDetails>,
+}
+
+/// The most holds a card shows, so it stays on the screen: the oldest ones,
+/// since a spoken "confirm" approves the oldest.
+const HOLDS_SHOWN: usize = 4;
+/// The characters of detail a card has room for, shared between the holds on
+/// it.
+const DETAIL_ROOM: usize = 600;
+
+/// The card's holds and what it shows of each one's details. A part that
+/// doesn't fit is counted, not dropped quietly ([`HoldDetails::fit`]).
+pub fn shown_details(holds: &[Hold]) -> Vec<Option<String>> {
+    let room = DETAIL_ROOM / holds.len().clamp(1, HOLDS_SHOWN);
+    holds
+        .iter()
+        .take(HOLDS_SHOWN)
+        .map(|h| h.details.as_ref().map(|d| d.fit(room)))
+        .collect()
+}
+
+/// The line under the card's holds, when it can't show them all.
+pub fn more_waiting(holds: &[Hold]) -> Option<String> {
+    let more = holds.len().checked_sub(HOLDS_SHOWN).filter(|&n| n > 0)?;
+    Some(format!(
+        "{more} more waiting: `cosmo status` shows them all"
+    ))
 }
 
 /// Everything the overlay draws.
@@ -111,11 +139,16 @@ impl View {
                 self.action = Some(plain_words(tool, args));
             }
             Event::ToolFinished { .. } => {}
-            Event::Held { token, action } => {
+            Event::Held {
+                token,
+                action,
+                details,
+            } => {
                 if !self.holds.iter().any(|h| &h.token == token) {
                     self.holds.push(Hold {
                         token: token.clone(),
                         action: plain_words(action, ""),
+                        details: details.clone(),
                     });
                 }
             }
@@ -162,10 +195,15 @@ impl View {
             if !self.holds.iter().any(|h| h.token == p.token) {
                 self.holds.push(Hold {
                     token: p.token.clone(),
-                    action: p.action.clone(),
+                    action: plain_words(&p.action, ""),
+                    details: p.details.clone(),
                 });
             }
         }
+        // Oldest first, as the daemon lists them: one whose event was missed
+        // was just added at the end.
+        self.holds
+            .sort_by_key(|h| status.pending_holds.iter().position(|p| p.token == h.token));
         if self.state == State::Idle {
             self.action = None;
         }
@@ -363,6 +401,7 @@ mod tests {
         v.apply(&Event::Held {
             token: "38e1b3fb".into(),
             action: "run_in_terminal".into(),
+            details: None,
         });
         v.apply(&state(State::Idle));
         assert!(v.visible(), "a pending confirm keeps the overlay up");
@@ -370,7 +409,8 @@ mod tests {
             v.holds,
             [Hold {
                 token: "38e1b3fb".into(),
-                action: "Running a command".into()
+                action: "Running a command".into(),
+                details: None,
             }]
         );
         assert!(v.apply(&Event::HoldResolved {
@@ -379,6 +419,110 @@ mod tests {
             summary: "ok".into(),
         }));
         assert!(!v.visible());
+    }
+
+    /// The card shows the daemon's details, heard as an event or read from
+    /// its status, and says when it can't show all of them.
+    #[test]
+    fn a_hold_shows_what_will_run_and_says_what_it_leaves_out() {
+        let long = format!(
+            "Run in the terminal: echo {} && rm notes.txt",
+            "a".repeat(2000)
+        );
+        let mut v = connected();
+        v.apply(&Event::Held {
+            token: "t1".into(),
+            action: "run_in_terminal".into(),
+            details: Some(HoldDetails(long.clone())),
+        });
+        let shown = shown_details(&v.holds).remove(0).unwrap();
+        assert!(
+            shown.starts_with("Run in the terminal: echo aaa"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("aaa && rm notes.txt"), "{shown}");
+        let left_out = long.chars().count() - DETAIL_ROOM;
+        assert!(
+            shown.contains(&format!(
+                "\n[… {left_out} characters not shown: `cosmo status` shows all …]\n"
+            )),
+            "{shown}"
+        );
+
+        let mut missed = connected();
+        let mut snapshot = status(State::Waiting, &["t2"]);
+        snapshot.pending_holds[0].details = Some(HoldDetails("Press: Enter".into()));
+        missed.reconcile(&snapshot);
+        assert_eq!(
+            shown_details(&missed.holds),
+            [Some("Press: Enter".to_owned())]
+        );
+    }
+
+    /// A spoken "confirm" approves the oldest hold, so the card shows the
+    /// oldest, and says how many it leaves out.
+    #[test]
+    fn a_card_shows_four_holds_and_counts_the_rest() {
+        let mut v = connected();
+        for n in 1..=4 {
+            v.apply(&held(&format!("t{n}"), &format!("Press: {n}")));
+        }
+        assert_eq!(shown_details(&v.holds).len(), 4);
+        assert_eq!(more_waiting(&v.holds), None);
+        v.apply(&held("t5", "Press: 5"));
+        let shown = |v: &View| {
+            shown_details(&v.holds)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&v), ["Press: 1", "Press: 2", "Press: 3", "Press: 4"]);
+        assert_eq!(
+            more_waiting(&v.holds).as_deref(),
+            Some("1 more waiting: `cosmo status` shows them all")
+        );
+        v.apply(&held("t6", "Press: 6"));
+        assert_eq!(
+            more_waiting(&v.holds).as_deref(),
+            Some("2 more waiting: `cosmo status` shows them all")
+        );
+        v.apply(&Event::HoldResolved {
+            token: "t1".into(),
+            executed: true,
+            summary: "ok".into(),
+        });
+        assert_eq!(shown(&v), ["Press: 2", "Press: 3", "Press: 4", "Press: 5"]);
+    }
+
+    /// The daemon's order is oldest first, even for a hold whose event was
+    /// missed.
+    #[test]
+    fn a_missed_older_hold_goes_first() {
+        let mut v = connected();
+        v.apply(&held("t2", "Press: 2"));
+        v.reconcile(&status(State::Waiting, &["t1", "t2"]));
+        let tokens: Vec<_> = v.holds.iter().map(|h| h.token.as_str()).collect();
+        assert_eq!(tokens, ["t1", "t2"]);
+    }
+
+    #[test]
+    fn a_hold_reads_the_same_from_an_event_or_the_status() {
+        let mut heard = connected();
+        heard.apply(&held("t1", "Press: 1"));
+        let mut read = connected();
+        let mut snapshot = status(State::Waiting, &["t1"]);
+        snapshot.pending_holds[0].action = "run_in_terminal".into();
+        read.reconcile(&snapshot);
+        assert_eq!(heard.holds[0].action, "Running a command");
+        assert_eq!(read.holds[0].action, heard.holds[0].action);
+    }
+
+    fn held(token: &str, details: &str) -> Event {
+        Event::Held {
+            token: token.into(),
+            action: "run_in_terminal".into(),
+            details: Some(HoldDetails(details.into())),
+        }
     }
 
     #[test]
@@ -499,6 +643,7 @@ mod tests {
                 .map(|t| cosmo_ipc::PendingHold {
                     token: (*t).into(),
                     action: "run a command".into(),
+                    details: None,
                     parked_at_ms: 0,
                 })
                 .collect(),
@@ -517,6 +662,7 @@ mod tests {
         v.apply(&Event::Held {
             token: "t1".into(),
             action: "click".into(),
+            details: None,
         });
         assert!(v.visible());
         assert!(v.reconcile(&status(State::Idle, &[])));
