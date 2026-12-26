@@ -135,6 +135,17 @@ def prepare(directory):
         (directory / part).mkdir(mode=0o700, parents=True)
 
 
+def agent_package(entry):
+    for parent in entry.parents:
+        manifest = parent / "package.json"
+        if manifest.is_file() and not manifest.is_symlink():
+            package = json.loads(manifest.read_text(encoding="utf-8"))
+            if package.get("name") == "@agent-sh/computer-use-linux":
+                return parent
+    raise RuntimeError("Could not find the desktop agent's npm package root")
+
+
+
 def daemon_command(directory, options, desktop):
     sockets, display = desktop
     display = {**display, "PATH": "/bench-observe:/bench-node:/usr/bin:/bin",
@@ -147,12 +158,13 @@ def daemon_command(directory, options, desktop):
         "/bench-observe": WRAPPERS,
     }
     if agent.suffix == ".js":
-        mounts["/bench-agent"] = agent.parent
+        package = agent_package(agent)
+        mounts["/bench-agent"] = package
         nvm_node = next((p / "bin/node" for p in agent.parents if (p / "bin/node").is_file()), None)
         mounts["/bench-node/node"] = executable(options.node or (
             nvm_node if nvm_node and nvm_node.exists() else "node"
         ))
-        agent_path = f"/bench-agent/{agent.name}"
+        agent_path = f"/bench-agent/{agent.relative_to(package).as_posix()}"
     else:
         mounts["/bench-agent/computer-use-linux"] = agent
         helper = agent.with_name("computer-use-linux-cosmic")

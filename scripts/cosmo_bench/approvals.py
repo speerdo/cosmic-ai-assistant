@@ -136,7 +136,7 @@ def parse(tool, line):
     return args
 
 
-def target(args, windows):
+def target(args, windows, *, for_counting=False):
     names = ("app_id", "window_id", "wm_class", "pid", "title", "window_title")
     selectors = {name: args[name] for name in names if args.get(name) is not None}
     if not selectors:
@@ -157,11 +157,16 @@ def target(args, windows):
             if key == "app_id" and isinstance(value, str):
                 if value.lower() != current.lower():
                     return False
+            elif for_counting and key in {"title", "window_title"} and isinstance(value, str):
+                if not value.strip() or value.strip().lower() not in current.lower():
+                    return False
             elif value != current:
                 return False
         return True
 
     hits = [w for w in windows if matches(w)]
+    if for_counting:
+        return next((w for w in hits if w["app"] in FIXTURES), None), True
     if len(hits) == 1 and hits[0]["app"] in FIXTURES:
         # A title may also match an unrelated window. The feed intentionally
         # does not export real titles, so require a single fixture app id or id.
@@ -184,7 +189,21 @@ def refusal(tool, details, task, windows):
         return "terminal selector"
     if tool == "clipboard_get":
         return None if task == "copy" else "clipboard outside copy task"
+    if windows is None:
+        return "window identity pending"
     window, named = target(args, windows)
+    if tool in {"click", "scroll"}:
+        if window is None and named:
+            return "window outside bench or ambiguous"
+        bounds = window.get("bounds") if window else None
+        if not bounds:
+            return "window position unknown"
+        if not named:
+            return "coordinates require a named window"
+        x, y = args.get("x"), args.get("y")
+        if (args.get("relative") is not True or type(x) is not int or type(y) is not int
+                or not (0 <= x < bounds[2] and 0 <= y < bounds[3])):
+            return "coordinates outside verified bounds"
     if window is None:
         return "window outside bench or ambiguous" if named else "no focused bench window"
     if tool in {"type_text", "set_value"}:
@@ -193,16 +212,6 @@ def refusal(tool, details, task, windows):
             return "invalid input text"
     if tool == "press_key" and not safe_key(args.get("key")):
         return "key not allowed"
-    if tool == "scroll" and not named:
-        return "scroll requires a named window"
-    if tool in {"click", "scroll"} and ("x" in args or "y" in args):
-        bounds = window.get("bounds")
-        x, y = args.get("x"), args.get("y")
-        if not named:
-            return "coordinates require a named window"
-        if (not bounds or args.get("relative") is not True or type(x) is not int or type(y) is not int
-                or not (0 <= x < bounds[2] and 0 <= y < bounds[3])):
-            return "window position unknown" if not bounds else "coordinates outside verified bounds"
     # AT-SPI uses a cache rooted at the last inspected app. Focus alone
     # does not prove that a cached element action is addressed to the fixture.
     if tool in {"set_value", "perform_action"} or (

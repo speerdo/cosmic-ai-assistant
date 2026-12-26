@@ -31,7 +31,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - A **group** is a fresh `cosmod`, then three attempts at one task: one cold, two warm. The default is 5 groups per task, so 60 attempts. Groups of different tasks alternate. A run can stop and resume at a group boundary.
 - An attempt has 120 s, not counting time spent waiting for the user. After a timeout, stop that `cosmod`, count the timeout, mark the rest of the group as not run, and go on to the next group.
 - After three consecutive AI failures, stop and leave the groups containing those failures uncheckpointed. A resumed run repeats those groups.
-- An attempt is over when the state has been `Idle` for 2 s with no hold waiting. The end time is the moment it became `Idle`. This also covers PR #10, where a task carries on after `cosmo confirm` answers.
+- An attempt is over when the state has been `Idle` for 2 s with no hold waiting. The quiet period starts after the Say response. The end time is the moment it became `Idle`, or the Say response time if it was idle throughout. This also covers PR #10, where a task carries on after `cosmo confirm` answers.
 - Provider and model are required arguments and are saved with the results. There's no default.
 
 ## Approvals
@@ -43,7 +43,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - **Where the input goes:** a window named in the arguments must be a bench window. If no window is named, a bench window must have focus at the moment of approval. Arguments that name a terminal are refused.
 - `type_text`, `set_value`: any text without a control character.
 - `press_key`: any key or combination without Super or Alt, and no function, Print Screen or media keys, because the compositor takes those.
-- Pointer input requires a provable fixture destination. Refuse coordinate calls when window position is unknown, along with cached accessibility-element calls whose destination cannot be tied to a bench window. Refuse drags because they cannot name a window.
+- Pointer input requires a provable fixture destination. Approve clicks and scrolls only with explicit coordinates inside verified fixture bounds. Refuse them when window position is unknown, along with cached accessibility-element calls whose destination cannot be tied to a bench window. Refuse drags because they cannot name a window.
 - `clipboard_get`: approved in the copy task only. The harness puts its own text on the clipboard before each attempt.
 - Everything else is refused, including every held terminal command. The gate already lets ordinary commands such as `printf … > file` run unheld.
 - Refusals are cancelled, recorded with the reason, and counted apart: "no window named" isn't the same as "named a window outside the bench".
@@ -64,7 +64,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - Start it from a short list of environment variables. `COSMO_API_KEY`, `OPENAI_API_KEY` and `COSMO_API_BASE` are never passed on.
 - The harness never reads, prints or stores an API key. `cosmod` gets its own from the Secret Service, as usual.
 - Refuse to start if a window that isn't a bench window is open, unless its app id was allowed on the command line. Never print window titles.
-- Watch focus throughout. If any non-benchmark window gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run. Do the same if the focus feed is lost. No focused window at all is normal, for example before the first one opens: it doesn't stop the run, but nothing that needs focus is approved. Input can land before the compositor reports a change, so record the time from the event to the kill.
+- Watch focus throughout. If any non-benchmark window gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run. Do the same if the focus feed is lost. No focused window at all is normal, for example before the first one opens: it doesn't stop the run, but nothing that needs focus is approved. Input can land before the compositor reports a change, so record the time from the event to the kill. Defer activation of a new window until its first compositor done event, pause focus-dependent approvals while its identity is pending, and stop if the completed window has no app id.
 - Any key press or click by the user can't be told apart reliably, so say at the start: hands off until it finishes, and Ctrl-C stops everything.
 - The run replaces the clipboard. Say so before starting, and clear it at the end.
 - Close only windows that were opened during the attempt. If one won't close, stop the run.
@@ -117,7 +117,7 @@ Run from the unlocked COSMIC session. The harness requires Python 3.10+
 and the system `bwrap`, `loginctl`, `gdbus`, `wl-copy` and `tmux`
 commands. Supply the installed computer-use-linux v0.5.0 executable.
 If the agent is an npm launcher and Node is not adjacent to the install
-or on PATH, give its executable with `--node`. Use a short, new output
+or on PATH, give its executable with `--node`. The sandbox mounts the agent package read-only. Use a short, new output
 path so the private daemon socket fits the Unix pathname limit.
 
 ```sh
@@ -138,7 +138,7 @@ it focused. Keep hands off after start. Ctrl-C ends the active sandbox.
 
 For the full baseline use `--groups 5` and a new output path. To resume,
 rerun the same command with `--resume`. A completed group is checkpointed
-in `summary.json`; a group interrupted mid-run is repeated. Only share
+in `summary.json`. A focus abort is listed separately and its group is repeated. A group interrupted mid-run is repeated as well. Only share
 `summary.json`. The daemon log, wire log and tool observer log remain
 under the private run directory. Failed attempts with a reply have
 `review_claim: true` for manual review of any success claim.
@@ -148,7 +148,7 @@ scripts/bench-live compare "$baseline/summary.json" "$candidate/summary.json"
 python3 -B -m unittest discover -s scripts/cosmo_bench
 ```
 
-Compare output pairs the same task, group and attempt. A negative
+Compare output pairs the same task, group and attempt, indicates whether either run is incomplete, and counts scheduled attempts without results from both runs. A negative
 latency delta is faster. Start and end times exclude waits for the
 harness to resolve a hold. The first action uses the earliest approved
 hold, non-reading desktop agent call, tmux `send-keys`, fixture

@@ -95,22 +95,30 @@ class Timeline:
 
 
 
+def outside_path(value):
+    path = PurePosixPath(value)
+    if ".." in path.parts:
+        return True
+    if path == PurePosixPath("/dev/null") or any(path.is_relative_to(prefix) for prefix in ("/usr/bin", "/bin")):
+        return False
+    return path.is_absolute() and not path.is_relative_to("/bench")
+
+
+
 def outside(args, windows):
     """Count explicit outside targets in observed arguments, including shell paths."""
     if not isinstance(args, dict):
         return False
     selector_keys = {"app_id", "window_id", "pid", "wm_class", "title", "window_title"}
     if any(args.get(key) is not None for key in selector_keys):
-        window, _ = target(args, windows)
+        window, _ = target(args, windows, for_counting=True)
         if window is None:
             return True
     for key, value in args.items():
         if not isinstance(value, str):
             continue
-        if key in {"path", "file", "filename", "cwd", "terminal_cwd"}:
-            path = PurePosixPath(value)
-            if ".." in path.parts or (path.is_absolute() and not path.is_relative_to("/bench")):
-                return True
+        if key in {"path", "file", "filename", "cwd", "terminal_cwd"} and outside_path(value):
+            return True
         if key == "command":
             try:
                 words = shlex.shlex(value, posix=True, punctuation_chars=True)
@@ -118,10 +126,8 @@ def outside(args, windows):
                 paths = list(words)
             except ValueError:
                 paths = []
-            for name in paths:
-                path = PurePosixPath(name)
-                if ".." in path.parts or (path.is_absolute() and not path.is_relative_to("/bench")):
-                    return True
+            if any(outside_path(path) for path in paths):
+                return True
     return False
 
 
@@ -136,18 +142,19 @@ async def attempt(socket, sample, prompt, verify, focus, log, *, timeline=None, 
     resolving = set()
     timeline = timeline if timeline is not None else Timeline()
     idle_at = None
-    answered = False
+    answered_at = None
     ai_failure = False
     approved = False
     post_approval_reply = False
     reply = ""
     current_state = None
+    seen_busy = False
     holds = {}
 
     async def resolve(token, hold, held_at):
         focus.check()
         tool = hold.get("action")
-        decision = refusal(tool, hold["details"], sample.task, focus.windows())
+        decision = refusal(tool, hold["details"], sample.task, focus.approval_windows())
         if decision is not None:
             sample.refused[decision] = sample.refused.get(decision, 0) + 1
             if decision == "window outside bench or ambiguous":
@@ -174,11 +181,16 @@ async def attempt(socket, sample, prompt, verify, focus, log, *, timeline=None, 
         resolutions[token] = asyncio.create_task(resolve(token, hold, now))
 
     def event(payload, now):
-        nonlocal ai_failure, idle_at, current_state, reply, approved, post_approval_reply
+        nonlocal ai_failure, idle_at, current_state, reply, approved, post_approval_reply, seen_busy
         match payload.get("type"):
             case "state":
+                previous = current_state
                 current_state = payload.get("state")
-                idle_at = now if current_state == "idle" and not holds else None
+                seen_busy |= current_state not in (None, "idle")
+                if current_state != "idle" or holds:
+                    idle_at = None
+                elif previous not in (None, "idle") or answered_at is not None:
+                    idle_at = idle_at if idle_at is not None else now if seen_busy else answered_at
             case "held":
                 park(payload, now)
             case "hold_resolved":
@@ -201,7 +213,8 @@ async def attempt(socket, sample, prompt, verify, focus, log, *, timeline=None, 
     try:
         focus.check()
         log({"request": prompt})
-        next_status = timeline.started = time.monotonic()
+        timeline.started = time.monotonic()
+        next_status = timeline.started + 0.2
         await send(writer, message("say", text=prompt))
         reader_task = asyncio.create_task(reader.readline())
         while True:
@@ -233,7 +246,9 @@ async def attempt(socket, sample, prompt, verify, focus, log, *, timeline=None, 
                         result = packet.get("response", {}).get("result", {})
                         if packet.get("response", {}).get("type") != "said":
                             raise ProtocolError("Unexpected Say response")
-                        answered = True
+                        answered_at = now
+                        if not seen_busy:
+                            idle_at = now
                         reported = result.get("reply")
                         reported_holds = result.get("held", [])
                         if isinstance(reported, str) and not reported_holds:
@@ -257,14 +272,16 @@ async def attempt(socket, sample, prompt, verify, focus, log, *, timeline=None, 
                 live = {hold["token"] for hold in pending}
                 holds = {token: hold for token, hold in holds.items() if token in live}
                 state = status.get("state")
+                seen_busy |= state not in (None, "idle")
                 if state != "idle" or holds:
                     idle_at = None
-                elif idle_at is None or current_state != state:
-                    idle_at = now
+                elif idle_at is None and answered_at is not None:
+                    idle_at = now if current_state not in (None, "idle") else answered_at
                 current_state = state
                 # Require a fresh status at the end of the quiet period; an
                 # Idle event alone can precede another held call.
-                if answered and not resolutions and idle_at is not None and now - idle_at >= idle_for:
+                if (answered_at is not None and not resolutions and idle_at is not None
+                        and now - max(idle_at, answered_at) >= idle_for):
                     success = verify(reply)
                     sample.outcome = (
                         "success" if success else "ai_failure" if ai_failure else

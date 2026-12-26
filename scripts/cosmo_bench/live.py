@@ -73,6 +73,7 @@ class Focus:
         self.ready = threading.Event()
         self.lock = threading.Lock()
         self.rows = []
+        self.pending_identity = False
         self.initial = frozenset()
         self.attempting = False
         self.failure = None
@@ -106,10 +107,15 @@ class Focus:
                                 self.changes.append(arrived)
                             self.window_events.append((arrived, rows))
                         self.rows = rows
+                        self.pending_identity = event.get("pending_identity", False)
                         self.ready.set()
                         for w in self.rows:
                             if w["active"] is True:
                                 self.check_window(w, arrived)
+                    elif "pending_identity" in event:
+                        self.pending_identity = True
+                    elif "unknown_app" in event:
+                        self.stop("compositor did not identify a window", arrived)
                     elif "activated" in event:
                         w = event["activated"]
                         self.check_window(w, arrived)
@@ -157,6 +163,10 @@ class Focus:
     def windows(self):
         with self.lock:
             return self.rows[:]
+
+    def approval_windows(self):
+        with self.lock:
+            return None if self.pending_identity else self.rows[:]
 
     def observations(self, timeline):
         with self.lock:
@@ -390,7 +400,7 @@ def prepare_output(args):
             **shape, "machine": platform.machine(), "kernel": platform.release(),
             "cosmic_version": args.cosmic_version,
             "started": datetime.now(timezone.utc).isoformat(),
-            "complete_groups": 0, "samples": [],
+            "complete_groups": 0, "samples": [], "aborts": [],
         }
     return summary, data
 
@@ -478,7 +488,7 @@ class Checkpoints:
         self.pending = []
 
     def observe(self, sample):
-        if sample.outcome == "not_run":
+        if sample.outcome in {"not_run", "aborted"}:
             return
         if sample.outcome == "ai_failure":
             self.streak += 1
@@ -488,6 +498,13 @@ class Checkpoints:
         if self.streak >= 3:
             raise RuntimeError("Three consecutive AI failures. Check the provider connection or key, then resume. "
                                "Groups containing the failure streak were not checkpointed.")
+
+    def abort(self, sample):
+        self.data.setdefault("aborts", []).append({
+            "task": sample.task, "group": sample.group, "attempt": sample.attempt,
+            "focus_event_to_kill_ms": sample.focus_event_to_kill_ms,
+        })
+        store(self.summary, self.data)
 
     def group(self, rows):
         self.pending.extend(rows)
@@ -573,12 +590,19 @@ async def run(args):
                                 for fixture in fixtures:
                                     fixture.close()
                                 if not focus.failure:
-                                    focus.close_new(prior)
+                                    try:
+                                        focus.close_new(prior)
+                                    except FocusStop:
+                                        pass
+                        if focus.failure or sample.outcome == "aborted":
+                            sample.focus_event_to_kill_ms = focus.kill_ms
+                            checkpoints.abort(sample)
+                            raise FocusStop(focus.failure or "focus safety stop")
                         rows.append(asdict(sample))
                         print(f"{task}, group {group + 1}, attempt {index + 1}: {sample.outcome}", flush=True)
                         checkpoints.observe(sample)
-                    checkpoints.group(rows)
                     focus.check()
+                    checkpoints.group(rows)
                 finally:
                     kill(daemon)
         checkpoints.flush()
@@ -592,9 +616,11 @@ def compare(first, second):
     fields = ("schema", "seed", "groups", "provider", "model")
     if any(first.get(key) != second.get(key) for key in fields):
         raise RuntimeError("Run settings differ. These attempts cannot be paired.")
-    pairs = {(s["group"], s["attempt"]): s for s in second["samples"]}
+    pairs = {(s["group"], s["attempt"]): s for s in second["samples"] if s["outcome"] != "not_run"}
     result = []
     for old in first["samples"]:
+        if old["outcome"] == "not_run":
+            continue
         key = (old["group"], old["attempt"])
         new = pairs.get(key)
         if new is None:
@@ -607,7 +633,13 @@ def compare(first, second):
             if old[metric] is not None and new[metric] is not None:
                 pair[f"delta_{metric}"] = new[metric] - old[metric]
         result.append(pair)
-    return result
+    planned_groups = first["groups"] * len(TASKS)
+    return {
+        "before_incomplete": first["complete_groups"] < planned_groups,
+        "after_incomplete": second["complete_groups"] < planned_groups,
+        "unpaired_attempts": planned_groups * 3 - len(result),
+        "pairs": result,
+    }
 
 
 def cli():

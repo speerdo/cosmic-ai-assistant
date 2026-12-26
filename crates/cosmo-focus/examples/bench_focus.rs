@@ -24,10 +24,50 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
 struct Window {
     foreign: top::ExtForeignToplevelHandleV1,
     cosmic: cosmic_top::ZcosmicToplevelHandleV1,
-    app: String,
+    identity: WindowIdentity,
     id: Option<u64>,
     handle: u64,
+}
+
+#[derive(Default)]
+struct WindowIdentity {
+    app: String,
+    done: bool,
     active: Option<bool>,
+    early_activation: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InitialDone {
+    UnknownApp,
+    Identified { activated: bool },
+}
+
+impl WindowIdentity {
+    fn update_active(&mut self, active: bool) -> bool {
+        let activated = active && self.active != Some(true);
+        self.active = Some(active);
+        if !self.done {
+            self.early_activation |= activated;
+            return false;
+        }
+        activated
+    }
+
+    fn complete(&mut self) -> InitialDone {
+        self.done = true;
+        if self.app.is_empty() {
+            InitialDone::UnknownApp
+        } else {
+            InitialDone::Identified {
+                activated: self.early_activation,
+            }
+        }
+    }
+
+    fn published_active(&self) -> Option<bool> {
+        if self.done { self.active } else { None }
+    }
 }
 
 #[derive(Default)]
@@ -43,9 +83,13 @@ impl Feed {
         let rows: Vec<_> = self
             .windows
             .iter()
-            .map(|w| json!({"handle": w.handle, "id": w.id, "app": w.app, "active": w.active}))
+            .map(|w| {
+                json!({"handle": w.handle, "id": w.id, "app": w.identity.app,
+                       "active": w.identity.published_active()})
+            })
             .collect();
-        emit(json!({"windows": rows}))
+        let pending = self.windows.iter().any(|w| !w.identity.done);
+        emit(json!({"windows": rows, "pending_identity": pending}))
     }
 }
 
@@ -70,7 +114,18 @@ fn main() -> anyhow::Result<()> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
     loop {
         queue.roundtrip(&mut state)?;
-        if state.windows.iter().all(|w| w.active.is_some()) {
+        if state
+            .windows
+            .iter()
+            .any(|w| w.identity.done && w.identity.app.is_empty())
+        {
+            bail!("compositor did not identify an initial window");
+        }
+        if state
+            .windows
+            .iter()
+            .all(|w| w.identity.published_active().is_some())
+        {
             break;
         }
         if std::time::Instant::now() >= until {
@@ -165,11 +220,13 @@ impl Dispatch<list::ExtForeignToplevelListV1, ()> for Feed {
             state.windows.push(Window {
                 foreign: toplevel,
                 cosmic,
-                app: String::new(),
+                identity: WindowIdentity::default(),
                 id: None,
                 handle: state.serial,
-                active: None,
             });
+            if state.ready {
+                let _ = emit(json!({"pending_identity": true}));
+            }
         }
     }
 
@@ -192,7 +249,16 @@ impl Dispatch<top::ExtForeignToplevelHandleV1, ()> for Feed {
         };
         let w = &mut state.windows[i];
         match event {
-            top::Event::AppId { app_id } => w.app = app_id,
+            top::Event::AppId { app_id } => w.identity.app = app_id,
+            top::Event::Done if !w.identity.done => match w.identity.complete() {
+                InitialDone::UnknownApp if state.ready => {
+                    let _ = emit(json!({"unknown_app": true}));
+                }
+                InitialDone::Identified { activated: true } if state.ready => {
+                    emit_activation(w);
+                }
+                _ => {}
+            },
             top::Event::Identifier { identifier } => {
                 // FNV-1a over the compositor's stable identifier, as used by
                 // computer-use-linux v0.5.0's COSMIC window selector.
@@ -242,12 +308,55 @@ impl Dispatch<cosmic_top::ZcosmicToplevelHandleV1, ()> for Feed {
             let active = flags
                 .chunks_exact(4)
                 .any(|flag| flag == 2_u32.to_ne_bytes());
-            if active && w.active != Some(true) && state.ready {
-                // Emit the transition before the end-of-batch snapshot, so
-                // a second activation cannot erase an unsafe first one.
-                let _ = emit(json!({"activated": {"handle": w.handle, "app": w.app}}));
+            if w.identity.update_active(active) && state.ready {
+                emit_activation(w);
             }
-            w.active = Some(active);
         }
+    }
+}
+
+fn emit_activation(window: &Window) {
+    // Emit before the end-of-batch snapshot so a second activation cannot
+    // erase an unsafe first one. An early activation is held until first done.
+    let _ = emit(json!({"activated": {"handle": window.handle, "app": window.identity.app}}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_activation_waits_for_app_id_and_first_done() {
+        let mut identity = WindowIdentity::default();
+        assert!(!identity.update_active(true));
+        assert_eq!(identity.published_active(), None);
+        identity.app = "io.github.speerdo.BenchNotes".into();
+        assert_eq!(identity.published_active(), None);
+        assert_eq!(
+            identity.complete(),
+            InitialDone::Identified { activated: true }
+        );
+        assert_eq!(identity.published_active(), Some(true));
+        assert!(!identity.update_active(true));
+    }
+
+    #[test]
+    fn early_activation_is_kept_even_if_the_window_loses_focus_before_done() {
+        let mut identity = WindowIdentity::default();
+        assert!(!identity.update_active(true));
+        assert!(!identity.update_active(false));
+        identity.app = "other.App".into();
+        assert_eq!(
+            identity.complete(),
+            InitialDone::Identified { activated: true }
+        );
+        assert_eq!(identity.published_active(), Some(false));
+    }
+
+    #[test]
+    fn missing_app_id_at_first_done_fails_closed() {
+        let mut identity = WindowIdentity::default();
+        assert!(!identity.update_active(true));
+        assert_eq!(identity.complete(), InitialDone::UnknownApp);
     }
 }

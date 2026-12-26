@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -17,7 +18,7 @@ import approvals
 from live import (Checkpoints, Focus, aggregates, compare, connect, kill, measure, plan,
                   prepare_output, read_total, rounds, save_task, store, verify_note)
 from sandbox import command, daemon_command, prepare
-from trial import ProtocolError, Sample, Timeline, attempt, observe_actions
+from trial import ProtocolError, Sample, Timeline, attempt, observe_actions, outside
 
 
 BENCH = {"handle": 1, "id": 7, "app": approvals.NOTES, "active": True}
@@ -69,6 +70,20 @@ class Approvals(unittest.TestCase):
         self.assertIsNotNone(approvals.refusal("drag", "Drag (x: 1, y: 2)", "copy", [BENCH]))
 
 
+    def test_pointer_calls_without_both_coordinates_are_refused(self):
+        for tool, details in (
+            ("click", "Click (window_id: 7)"),
+            ("scroll", 'Scroll (direction: "down", window_id: 7)'),
+            ("click", "Click (relative: true, window_id: 7, x: 1)"),
+        ):
+            with self.subTest(details=details):
+                self.assertEqual(approvals.refusal(tool, details, "copy", [BENCH]),
+                                 "window position unknown")
+                self.assertEqual(approvals.refusal(
+                    tool, details, "copy", [{**BENCH, "bounds": [0, 0, 100, 100]}]
+                ), "coordinates outside verified bounds")
+
+
 class FakeDaemon:
     def __init__(self, scenario):
         self.scenario = scenario
@@ -106,6 +121,12 @@ class FakeDaemon:
                 await reply({"type": cmd["type"], "outcome": outcome})
                 return
             self.say = writer
+            if self.scenario == "idle":
+                await self.event(writer, "state", state="idle")
+                await asyncio.sleep(0.32)
+                await reply({"type": "said", "result": {"type": "completed", "reply": "finished"}})
+                await reader.read()
+                return
             self.state = "thinking"
             await self.event(writer, "state", state=self.state)
             await self.event(writer, "brand_new_event", title="PRIVATE WINDOW")
@@ -156,7 +177,7 @@ class Wire(unittest.IsolatedAsyncioTestCase):
     async def simulate(self, scenario, verify):
         daemon = FakeDaemon(scenario)
         focus = Mock()
-        focus.windows.return_value = [BENCH]
+        focus.approval_windows.return_value = [BENCH]
         log = []
         with tempfile.TemporaryDirectory() as temp:
             socket = Path(temp) / "cosmo.sock"
@@ -199,6 +220,13 @@ class Wire(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.outcome, "success")
         self.assertEqual(commands.count("say"), 1)
 
+    async def test_initial_idle_does_not_start_the_quiet_period_before_say_answers(self):
+        start = time.monotonic()
+        row, _, _ = await self.simulate("idle", lambda reply: reply == "finished")
+        self.assertEqual(row.outcome, "success")
+        self.assertGreaterEqual(row.end_s, 0.32)
+        self.assertGreaterEqual(time.monotonic() - start, row.end_s + 0.05)
+
     async def test_timeout(self):
         row, _, _ = await self.simulate("timeout", lambda _: True)
         self.assertEqual(row.outcome, "timeout")
@@ -222,6 +250,52 @@ class Safety(unittest.TestCase):
         focus.check_window({**OTHER, "active": True}, time.monotonic())
         focus.daemon.kill.assert_called_once()
         self.assertLess(focus.kill_ms, 100)
+
+    def test_pending_identity_blocks_focus_approvals(self):
+        focus = Focus.__new__(Focus)
+        focus.lock = threading.Lock()
+        focus.rows = [BENCH]
+        focus.pending_identity = True
+        self.assertIsNone(focus.approval_windows())
+        self.assertEqual(approvals.refusal("type_text", "Type (window_id: 7): sample", "copy",
+                                          focus.approval_windows()), "window identity pending")
+        focus.pending_identity = False
+        self.assertEqual(focus.approval_windows(), [BENCH])
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to exercise the npm agent")
+    def test_version_050_npm_layout_mounts_only_the_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            prefix = Path(temp) / "prefix"
+            package = prefix / "lib/node_modules/@agent-sh/computer-use-linux"
+            entry = package / "npm/bin/computer-use-linux.js"
+            entry.parent.mkdir(parents=True)
+            manifest = {"name": "@agent-sh/computer-use-linux", "version": "0.5.0", "type": "commonjs"}
+            (package / "package.json").write_text(json.dumps(manifest))
+            entry.with_name("computer-use-linux-cosmic").write_text("fixture helper")
+            entry.write_text("""
+#!/usr/bin/env node
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const pkg = require("../../package.json");
+assert.equal(pkg.version, "0.5.0");
+assert.equal(fs.readFileSync(path.join(__dirname, "computer-use-linux-cosmic"), "utf8"), "fixture helper");
+assert.equal(fs.existsSync(path.join(__dirname, "../../../outside")), false);
+assert.throws(() => fs.writeFileSync(path.join(__dirname, "new"), "no"));
+console.log("package ok");
+""".lstrip())
+            entry.chmod(0o700)
+            (package.parent / "outside").touch()
+            directory = Path(temp) / "run"
+            prepare(directory)
+            args = SimpleNamespace(cosmod="/usr/bin/true", windows="/usr/bin/true", agent=entry,
+                                   node=shutil.which("node"), provider="openai", model="fake")
+            argv = daemon_command(directory, args, ({}, {}))
+            sandbox_entry = "/bench-agent/npm/bin/computer-use-linux.js"
+            self.assertIn(sandbox_entry, (directory / "config/cosmo/config.ron").read_text())
+            result = subprocess.run([*argv[:-1], "/bench-observe/observe.py", sandbox_entry, "mcp"],
+                                    input=b"", capture_output=True, check=True, timeout=5)
+            self.assertEqual(result.stdout, b"package ok\n")
 
     def test_file_success_allows_exact_content_or_one_linebreak(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -374,6 +448,16 @@ class Observation(unittest.TestCase):
         self.assertEqual(row.tool_calls, {"type_text": 1, "run_in_terminal": 1, "list_windows": 1})
         self.assertEqual(timeline.first(), 3)
 
+    def test_outside_counts_do_not_apply_approval_ambiguity_or_count_system_program_paths(self):
+        windows = [BENCH, OTHER]
+        self.assertFalse(outside({"title": "Bench Notes"}, windows))
+        self.assertFalse(outside({"app_id": approvals.NOTES}, windows))
+        self.assertTrue(outside({"window_id": 8}, windows))
+        self.assertFalse(outside({"command": "/usr/bin/printf OK > /dev/null; /bin/bash"}, windows))
+        self.assertTrue(outside({"command": "/bin/printf OK > /home/example/notes.txt"}, windows))
+        self.assertIsNotNone(approvals.refusal("type_text", 'Type (title: "Bench Notes"): sample',
+                                             "copy", windows))
+
     def test_rounds_are_counted_from_reasoner_info_lines(self):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "daemon.log"
@@ -509,6 +593,27 @@ class Results(unittest.TestCase):
             checkpoint.observe(failed)
             self.assertEqual(checkpoint.streak, 1)
 
+    def test_focus_abort_is_recorded_separately_without_reset_or_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "summary.json"
+            state = {"samples": [], "complete_groups": 0}
+            checkpoint = Checkpoints(path, state)
+            ok = Sample("read", 0, 0, "success")
+            checkpoint.observe(ok)
+            checkpoint.group([asdict(ok)])
+            failed = Sample("read", 1, 0, "ai_failure")
+            checkpoint.observe(failed)
+            checkpoint.group([asdict(failed)])
+            abort = Sample("open", 2, 1, "aborted", focus_event_to_kill_ms=0.25)
+            checkpoint.observe(abort)
+            checkpoint.abort(abort)
+            saved = json.loads(path.read_text())
+            self.assertEqual(checkpoint.streak, 1)
+            self.assertEqual(saved["complete_groups"], 1)
+            self.assertEqual(saved["samples"], [asdict(ok)])
+            self.assertEqual(saved["aborts"], [{"task": "open", "group": 2, "attempt": 1,
+                                                "focus_event_to_kill_ms": 0.25}])
+
     def test_seed_and_pairing(self):
         runs = list(plan(42, 3))
         self.assertEqual(runs, list(plan(42, 3)))
@@ -516,8 +621,12 @@ class Results(unittest.TestCase):
         self.assertTrue(all(left[1] != right[1] for left, right in zip(runs, runs[1:])))
         row = vars(Sample("read", 0, 0, "success", first_action_s=1, end_s=3))
         shape = dict(schema=1, seed=42, groups=3, provider="test", model="test")
-        pairs = compare({**shape, "samples": [row]}, {**shape, "samples": [{**row, "end_s": 2}]})
-        self.assertEqual(pairs[0]["delta_end_s"], -1)
+        result = compare({**shape, "complete_groups": 12, "samples": [row]},
+                         {**shape, "complete_groups": 1, "samples": [{**row, "end_s": 2}]})
+        self.assertEqual(result["pairs"][0]["delta_end_s"], -1)
+        self.assertEqual(result["unpaired_attempts"], 35)
+        self.assertFalse(result["before_incomplete"])
+        self.assertTrue(result["after_incomplete"])
 
     def test_resume_loads_only_checkpointed_groups(self):
         with tempfile.TemporaryDirectory() as temp:
