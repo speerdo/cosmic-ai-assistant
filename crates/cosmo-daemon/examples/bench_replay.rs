@@ -290,7 +290,10 @@ impl Rig {
     }
 
     async fn attempt(&mut self, task: Task, input: &[f32], rounds: &Rounds) -> Result<Sample> {
-        while self.events.try_recv().is_ok() {}
+        while !matches!(
+            self.events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+        ) {}
         while self.playback.try_recv().is_ok() {}
         let rounds_before = rounds.0.load(Relaxed);
         let calls_before = self.desktop.calls.load(Relaxed);
@@ -326,6 +329,18 @@ impl Rig {
         while self.playback.try_recv().is_ok() {}
         let released = Instant::now();
         triggers.send(Trigger::Release(released))?;
+        // The microphone keeps delivering frames after key-up. Feed silence at
+        // capture cadence once the fixture ends so ears can detect that tail.
+        let tail = tokio::spawn(async move {
+            let silence = vec![0.0; chunk_size];
+            let frame = Duration::from_millis(10);
+            let mut at = released + frame;
+            while at <= released + ears::MAX_TAIL {
+                tokio::time::sleep_until(at.into()).await;
+                ring.write(&silence);
+                at += frame;
+            }
+        });
         let mut sample = Sample::default();
         let measured = tokio::time::timeout(TURN_TIMEOUT, async {
             let Some(Turn::Transcript(commit, text)) = turns.recv().await else {
@@ -354,15 +369,21 @@ impl Rig {
                 }
             }
             // The final engine result can race its last broadcast events.
-            while let Ok(event) = self.events.try_recv() {
-                if let Event::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    ..
-                } = event
-                {
-                    sample.prompt = Some(prompt_tokens as f64);
-                    sample.completion = Some(completion_tokens as f64);
+            loop {
+                match self.events.try_recv() {
+                    Ok(Event::Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        ..
+                    }) => {
+                        sample.prompt = Some(prompt_tokens as f64);
+                        sample.completion = Some(completion_tokens as f64);
+                    }
+                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(
+                        broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed,
+                    ) => break,
                 }
             }
             if matches!(task, Task::Maximize) && sample.audible.is_some() {
@@ -386,6 +407,8 @@ impl Rig {
         })
         .await;
 
+        tail.abort();
+        let _ = tail.await;
         drop(triggers);
         ears.await?;
         let running = host.running.lock().unwrap().take();
