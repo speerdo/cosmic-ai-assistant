@@ -44,7 +44,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - `type_text`, `set_value`: any text without a control character.
 - `press_key`: any key or combination without Super or Alt, and no function, Print Screen or media keys, because the compositor takes those.
 - Pointer input requires a provable fixture destination. Approve clicks and scrolls only with explicit coordinates inside verified fixture bounds. Refuse them when window position is unknown, along with cached accessibility-element calls whose destination cannot be tied to a bench window. Refuse drags because they cannot name a window.
-- `clipboard_get`: approved in the copy task only. The harness puts its own text on the clipboard before each attempt.
+- `clipboard_get`: approved in the copy task only, with the wording on main or the one from CAA-13, which adds that the content goes to the AI provider. The harness puts its own text on the clipboard before each attempt.
 - Everything else is refused, including every held terminal command. The gate already lets ordinary commands such as `printf … > file` run unheld.
 - Refusals are cancelled, recorded with the reason, and counted apart: "no window named" isn't the same as "named a window outside the bench".
 - If the build sends no `details`, it approves nothing and stops the run with a clear message.

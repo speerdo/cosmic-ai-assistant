@@ -17,6 +17,8 @@ VERBS = {
     "perform_action": ("Perform an action", "action"),
     "clipboard_get": ("Read the clipboard", None),
 }
+# From CAA-13 a confirmed read goes to the model, and the hold says so.
+CLIPBOARD_SENT = "Read the clipboard and send what's in it to the AI provider"
 SELECTORS = {"app_id", "pid", "window_id", "wm_class"}
 ELEMENT = {"element_index", "name", "role", "states", "text"}
 TERMINAL = {"tty", "terminal_pid", "terminal_command", "terminal_cwd"}
@@ -102,6 +104,8 @@ def parse(tool, line):
     if len(line) > 65536:
         raise ValueError("oversize hold details")
     verb, main = VERBS[tool]
+    if tool == "clipboard_get" and line.startswith(CLIPBOARD_SENT):
+        verb = CLIPBOARD_SENT
     if not line.startswith(verb):
         raise ValueError("unexpected hold verb")
     rest = unescape(line[len(verb):])

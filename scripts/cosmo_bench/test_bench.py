@@ -58,8 +58,13 @@ class Approvals(unittest.TestCase):
             self.assertEqual(approvals.refusal("press_key", f"Press: {key}", "copy", [BENCH]), "key not allowed")
         for key in ("Ctrl+Shift+C", "Return"):
             self.assertIsNone(approvals.refusal("press_key", f"Press: {key}", "copy", [BENCH]))
-        self.assertIsNone(approvals.refusal("clipboard_get", "Read the clipboard", "copy", []))
-        self.assertIsNotNone(approvals.refusal("clipboard_get", "Read the clipboard", "read", [BENCH]))
+        # The wording on main, and the one from CAA-13.
+        for line in ("Read the clipboard",
+                     "Read the clipboard and send what's in it to the AI provider"):
+            self.assertIsNone(approvals.refusal("clipboard_get", line, "copy", []))
+            self.assertIsNotNone(approvals.refusal("clipboard_get", line, "read", [BENCH]))
+            self.assertIsNotNone(approvals.refusal("clipboard_get", line + " and more", "copy", []))
+            self.assertIsNotNone(approvals.refusal("clipboard_get", line + ' (path: "x")', "copy", []))
         self.assertIsNotNone(approvals.refusal("run_in_terminal", "Run in the terminal: echo foo", "save", [BENCH]))
 
     def test_pointer_requires_a_proven_named_target(self):
