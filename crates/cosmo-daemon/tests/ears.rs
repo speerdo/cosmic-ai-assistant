@@ -25,6 +25,7 @@ struct TestHost {
     states: Mutex<Vec<State>>,
     interrupted: AtomicBool,
     paused: AtomicBool,
+    can_stop: AtomicBool,
     turns: Mutex<Vec<(String, cosmo_gate::UtteranceSource)>>,
     levels: std::sync::atomic::AtomicUsize,
 }
@@ -57,6 +58,9 @@ impl Host for TestHost {
     }
     fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+    fn can_stop(&self) -> bool {
+        self.can_stop.load(Ordering::SeqCst)
     }
     fn hotwords(&self) -> String {
         String::new()
@@ -340,6 +344,64 @@ async fn nothing_listens_while_paused() {
     let host = rig.finish().await;
     assert!(host.states.lock().unwrap().is_empty());
     assert!(host.finals.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_key_hold_hears_stop_and_nothing_else() {
+    let _turn = exclusive().await;
+    let mut seed = 11;
+    let mut script = room(1.0, &mut seed);
+    let at = |s: &[f32]| s.len() as f32 / RATE as f32;
+    let stop_from = at(&script);
+    script.extend(say("Stop.").await);
+    let stop_to = at(&script);
+    script.extend(room(2.0, &mut seed));
+    let other_from = at(&script);
+    script.extend(say("Open the terminal.").await);
+    let other_to = at(&script);
+    script.extend(room(2.0, &mut seed));
+    let rig = rig(script);
+    rig.host.paused.store(true, Ordering::SeqCst);
+    rig.host.can_stop.store(true, Ordering::SeqCst);
+    for (from, to) in [(stop_from, stop_to), (other_from, other_to)] {
+        sleep_until(rig.mic.at(from - 0.2)).await;
+        rig.triggers.send(Trigger::Press(Instant::now())).unwrap();
+        sleep_until(rig.mic.at(to + 0.2)).await;
+        rig.triggers.send(Trigger::Release(Instant::now())).unwrap();
+    }
+    let host = rig.finish().await;
+
+    let turns = host.turns.lock().unwrap().clone();
+    println!("turns {turns:?}");
+    let [(text, source)] = &turns[..] else {
+        panic!("only the Stop becomes a turn: {turns:?}");
+    };
+    assert!(cosmo_reflex::is_stop(text), "{text:?}");
+    assert_eq!(*source, cosmo_gate::UtteranceSource::KeyHeld);
+    // Both holds were recorded; the second was discarded after decoding.
+    assert_eq!(
+        *host.states.lock().unwrap(),
+        [State::Listening, State::Idle, State::Listening, State::Idle]
+    );
+    // Nothing heard while paused is shown, the Stop included.
+    assert!(host.finals.lock().unwrap().is_empty());
+    assert!(host.partials.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listen_cannot_open_the_mic_while_paused() {
+    let _turn = exclusive().await;
+    let (script, from, to) = love();
+    let rig = rig(script);
+    rig.host.paused.store(true, Ordering::SeqCst);
+    rig.host.can_stop.store(true, Ordering::SeqCst);
+    sleep_until(rig.mic.at(from - 0.2)).await;
+    rig.triggers.send(Trigger::Toggle).unwrap();
+    sleep_until(rig.mic.at(to)).await;
+    rig.triggers.send(Trigger::Toggle).unwrap();
+    let host = rig.finish().await;
+    assert!(host.states.lock().unwrap().is_empty(), "never listened");
+    assert!(host.turns.lock().unwrap().is_empty());
 }
 
 // ---- the wake word (phase 7) ----------------------------------------------

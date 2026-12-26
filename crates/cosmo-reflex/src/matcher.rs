@@ -27,6 +27,27 @@ const FILLER: &[&str] = &[
     "you", "will",
 ];
 
+/// Whether the whole utterance asks Cosmo to stop what it's doing ("stop",
+/// "hey Cosmo, cancel that"). "Stop the music" is a player command, and
+/// anything with more to say goes on as an instruction.
+pub fn is_stop(transcript: &str) -> bool {
+    let words = words(transcript);
+    let w: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !FILLER.contains(w))
+        .collect();
+    match w.as_slice() {
+        [] => false,
+        ["cancel"]
+        | ["stop" | "cancel", "that" | "everything"]
+        | ["cancel", "it"]
+        | ["stop", "talking"] => true,
+        // "Stop", "stop stop stop".
+        w => w.iter().all(|w| *w == "stop"),
+    }
+}
+
 pub struct Matcher {
     apps: AppIndex,
 }

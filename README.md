@@ -52,6 +52,7 @@ Hold Right Ctrl and speak, or say "Cosmo, ..." with the wake word on.
 |---|---|---|
 | "Pause the music", "next track", "volume up", "mute" | Controls the player or the volume | instant, local |
 | "What time is it?", "what's the date?" | Answered from your clock | instant, local |
+| "Stop", "cancel" (or `cosmo stop`) | Stops what cosmo is doing: thinking, a running tool, a held action, or speech ([details](docs/task-control.md)) | instant, local |
 | "Open Firefox", "open the PDF reader", "open Chromium in a new workspace" | Launches any installed app, by name or by what it is (a web browser, a PDF reader) | instant, local |
 | "Focus Discord", "switch to workspace 2", "move this window to workspace 3", "maximize this window" | Drives your windows and workspaces | instant, local |
 | "How's the weather?", "what's in the news?" | Reads your forecast and chosen feeds | reasoning model |

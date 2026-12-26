@@ -20,6 +20,7 @@
 pub mod anthropic;
 mod failure;
 pub use failure::Failure;
+pub mod history;
 pub mod login;
 pub mod provider;
 pub mod secret;
@@ -346,13 +347,7 @@ impl Reasoner {
                                     tracing::info_span!("tool", tool = %name, held = true);
                                 let _t = tool_span.enter();
                                 let token = gate.park(&name, args.clone(), name.to_string());
-                                history.push(tool_result(
-                                    &call_id,
-                                    &format!(
-                                        "HELD: parked for local confirmation (token {token}). \
-                                         It has not run."
-                                    ),
-                                ));
+                                history.push(tool_result(&call_id, &history::held(&token)));
                                 held = Some(ToolOutcome::Held {
                                     token,
                                     tool: name.clone(),
@@ -572,7 +567,7 @@ fn stalled(idle: Duration) -> ReasonError {
 /// an assistant message announces a tool call that no tool message answers,
 /// so skipping one — by returning early on a hold, say — poisons the history
 /// for every subsequent turn, not just this one.
-fn tool_result(call_id: &str, content: &str) -> Value {
+pub(crate) fn tool_result(call_id: &str, content: &str) -> Value {
     json!({"role": "tool", "tool_call_id": call_id, "content": content})
 }
 

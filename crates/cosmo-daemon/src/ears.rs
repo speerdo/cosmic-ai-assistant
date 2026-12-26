@@ -69,6 +69,10 @@ pub trait Host: Send + Sync {
     fn interrupt_speech(&self);
     /// Not accepting input (`cosmo toggle`).
     fn paused(&self) -> bool;
+    /// There is a task, a held action or speech that a Stop would end.
+    fn can_stop(&self) -> bool {
+        false
+    }
     /// Hotwords for this recording, one per line (see
     /// `cosmo_stt::hotwords::Hotwords::for_app`).
     fn hotwords(&self) -> String;
@@ -346,7 +350,11 @@ pub async fn run(
                 }
             }
         };
-        if host.paused() {
+        // Paused, the mic stays unused unless the trigger key is held, and
+        // then only to hear a Stop. `cosmo listen` doesn't count: any script
+        // can run it (scripts have `cosmo stop`).
+        let paused = host.paused();
+        if paused && !(matches!(start, Start::Key(_)) && host.can_stop()) {
             continue;
         }
         let stt = match models.stt() {
@@ -361,7 +369,7 @@ pub async fn run(
         let mut start = start;
         let outcome = loop {
             listening.store(true, Ordering::Release);
-            let outcome = record(&ring, &stt, &mut triggers, host.as_ref(), start).await;
+            let outcome = record(&ring, &stt, &mut triggers, host.as_ref(), start, paused).await;
             listening.store(false, Ordering::Release);
             match outcome {
                 Outcome::Pressed(at) => start = Start::Key(at),
@@ -374,6 +382,14 @@ pub async fn run(
         let Outcome::Committed(text, latency) = outcome else {
             continue;
         };
+        // Recorded or finished while paused: a Stop is acted on, and
+        // anything else is dropped, never shown or logged.
+        if paused || host.paused() {
+            if matches!(start, Start::Key(_)) && cosmo_reflex::is_stop(&text) {
+                Arc::clone(&host).turn(text, cosmo_gate::UtteranceSource::KeyHeld);
+            }
+            continue;
+        }
         host.emit(Event::Transcript {
             text: text.clone(),
             r#final: true,
@@ -498,6 +514,7 @@ async fn record(
     triggers: &mut mpsc::UnboundedReceiver<Trigger>,
     host: &dyn Host,
     start: Start,
+    paused: bool,
 ) -> Outcome {
     host.interrupt_speech();
     let (by_key, pressed) = match start {
@@ -553,11 +570,14 @@ async fn record(
         let mut backstop = false;
         for e in session.push(&samples) {
             match e {
-                cosmo_stt::Event::Partial(text) => host.emit(Event::Transcript {
-                    text,
-                    r#final: false,
-                    latency_ms: None,
-                }),
+                cosmo_stt::Event::Partial(text) if !(paused || host.paused()) => {
+                    host.emit(Event::Transcript {
+                        text,
+                        r#final: false,
+                        latency_ms: None,
+                    });
+                }
+                cosmo_stt::Event::Partial(_) => {}
                 cosmo_stt::Event::Backstop => backstop = true,
                 cosmo_stt::Event::Segment { .. } => {}
             }

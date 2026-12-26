@@ -43,6 +43,9 @@ pub struct Config {
     pub allowed_tools: Vec<String>,
     /// tmux session the terminal tools operate in.
     pub tmux_session: String,
+    /// How long one task may run before Cosmo stops it, in seconds. Time
+    /// spent waiting for the user doesn't count.
+    pub task_deadline_secs: u64,
     /// Voice provider for spoken output (phase 2). A provider name only —
     /// never a credential (same rule as `provider` above).
     pub voice_provider: String,
@@ -102,6 +105,7 @@ impl Default for Config {
             agent_args: vec!["mcp".into()],
             allowed_tools: default_allowed_tools(),
             tmux_session: "cosmo".into(),
+            task_deadline_secs: 180,
             // Local by default (§2.5): Kokoro needs no key and no network
             // once `scripts/fetch-models` has run; "openai" is the cloud
             // alternative with a stored key.
@@ -190,6 +194,11 @@ pub fn load_from(path: &std::path::Path) -> Result<Config, ConfigError> {
 
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.task_deadline_secs == 0 {
+            return Err(ConfigError::Parse(
+                "task_deadline_secs must be at least 1".into(),
+            ));
+        }
         if !matches!(self.api_format.as_str(), "" | "openai" | "anthropic") {
             return Err(ConfigError::Parse(format!(
                 "api_format {:?} must be \"openai\", \"anthropic\" or empty",
@@ -375,6 +384,10 @@ pub fn commented_default() -> String {
     // tmux session used by the terminal tools.
     // tmux_session: "{tmux_session}",
 
+    // The longest one task may run, in seconds, before cosmo stops it and
+    // says what it got done.
+    // task_deadline_secs: {task_deadline_secs},
+
     // Voice output (phase 2). A provider name only — never a key.
     // "kokoro" speaks locally once `cosmo models fetch` has run; "openai"
     // is the cloud alternative (uses the stored key). Voice ids come from
@@ -433,6 +446,7 @@ pub fn commented_default() -> String {
             .join(", "),
         tools = tools,
         tmux_session = d.tmux_session,
+        task_deadline_secs = d.task_deadline_secs,
         voice_provider = d.voice_provider,
         voice_id = d.voice_id,
         voice_model = d.voice_model,
