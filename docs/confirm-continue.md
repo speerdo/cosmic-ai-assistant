@@ -78,7 +78,8 @@ applets already handle the events that follow. A refused call answers with an
 error starting "not run:".
 
 The result replaces "HELD" in the history as it came from the tool, through
-the same filters and per-tool limits, with no wording about approval.
+the same filters and per-tool limits, with no wording about approval. The hold
+for `clipboard_get` says so: what's in the clipboard goes to the AI provider.
 
 The task gets the time it had left, at least 30 s (never more than
 `task_deadline_secs`). Waiting for the user costs none of it.
