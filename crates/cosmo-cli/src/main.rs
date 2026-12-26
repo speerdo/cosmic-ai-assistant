@@ -13,7 +13,9 @@ use clap::{Parser, Subcommand};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use cosmo_ipc::{Command, DaemonMessage, Event, Request, Response, TurnResult, socket_path};
+use cosmo_ipc::{
+    Command, DaemonMessage, Event, HoldDetails, Request, Response, TurnResult, socket_path,
+};
 
 mod setup;
 
@@ -300,6 +302,14 @@ async fn exchange(
     }
 }
 
+/// What a held action will do (or did), whole, under its line. The daemon
+/// has already written out anything that could disguise it.
+fn print_details(details: Option<&HoldDetails>) {
+    if let Some(HoldDetails(text)) = details {
+        println!("    {text}");
+    }
+}
+
 fn print_event(event: &Event) {
     match event {
         Event::State { state } => println!("[state] {state:?}"),
@@ -310,8 +320,13 @@ fn print_event(event: &Event) {
             latency_ms,
             ..
         } => println!("[tool] {tool} -> ok={ok} ({latency_ms} ms)"),
-        Event::Held { token, action } => {
-            println!("[hold] {action} — confirm with: cosmo confirm {token}")
+        Event::Held {
+            token,
+            action,
+            details,
+        } => {
+            println!("[hold] {action} — confirm with: cosmo confirm {token}");
+            print_details(details.as_ref());
         }
         Event::HoldResolved {
             executed, summary, ..
@@ -488,6 +503,7 @@ fn render(response: Response) -> i32 {
                         "pending:   {} — {} (parked at {})",
                         hold.token, hold.action, hold.parked_at_ms
                     );
+                    print_details(hold.details.as_ref());
                 }
             }
             0
@@ -506,10 +522,16 @@ fn render(response: Response) -> i32 {
                 println!("{reply}");
                 for hold in held {
                     println!("held: {} — {}", hold.token, hold.action);
+                    print_details(hold.details.as_ref());
                 }
                 0
             }
-            TurnResult::ConfirmedLocally { token, summary } => {
+            TurnResult::ConfirmedLocally {
+                token,
+                summary,
+                details,
+            } => {
+                print_details(details.as_ref());
                 println!("confirmed {token}: {summary}");
                 0
             }
@@ -531,7 +553,12 @@ fn render(response: Response) -> i32 {
             }
         },
         Response::Confirm { outcome } => match outcome {
-            cosmo_ipc::ConfirmOutcome::Executed { token, summary } => {
+            cosmo_ipc::ConfirmOutcome::Executed {
+                token,
+                summary,
+                details,
+            } => {
+                print_details(details.as_ref());
                 println!("confirmed {token}: {summary}");
                 0
             }

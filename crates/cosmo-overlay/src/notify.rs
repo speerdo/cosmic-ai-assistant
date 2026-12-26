@@ -6,17 +6,38 @@ use cosmo_ipc::Event;
 
 use crate::view::plain_words;
 
+/// How much of a held action's details a notification carries.
+const NOTIFIED: usize = 300;
+
+/// `body` for a server that reads markup in it (`body-markup`): every
+/// notification here is plain text.
+fn literal(body: &str) -> String {
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// The notification an event deserves, if any: (summary, body).
 pub fn for_event(event: &Event) -> Option<(String, String)> {
     match event {
         Event::AiFailure { reason } => Some(("cosmo".into(), reason.clone())),
-        Event::Held { token, action } => Some((
-            "cosmo needs your confirmation".into(),
-            format!(
+        Event::Held {
+            token,
+            action,
+            details,
+        } => {
+            let mut body = format!(
                 "{} — confirm with: cosmo confirm {token}",
                 plain_words(action, "")
-            ),
-        )),
+            );
+            if let Some(details) = details {
+                // A notification may show only the first lines: say where
+                // the whole of it is before it starts.
+                body.push_str(" (all of it: cosmo status)\n");
+                body.push_str(&details.fit(NOTIFIED));
+            }
+            Some(("cosmo needs your confirmation".into(), body))
+        }
         Event::Reply { text } if !text.trim().is_empty() => Some(("cosmo".into(), text.clone())),
         _ => None,
     }
@@ -65,10 +86,27 @@ pub async fn run() {
         eprintln!("cosmo-overlay: no layer shell and no session bus: nothing to show on");
         return;
     };
+    let markup = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "GetCapabilities",
+            &(),
+        )
+        .await
+        .ok()
+        .and_then(|reply| reply.body().deserialize::<Vec<String>>().ok())
+        // Unknown: assume it does. Plain text then shows `&lt;` for `<`,
+        // which misleads nobody; markup left in could hide text.
+        .is_none_or(|caps| caps.iter().any(|c| c == "body-markup"));
     while let Some(update) = rx.recv().await {
         if let cosmo_ipc::client::Update::Event(event) = update
-            && let Some((summary, body)) = for_event(&event)
+            && let Some((summary, mut body)) = for_event(&event)
         {
+            if markup {
+                body = literal(&body);
+            }
             let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
                 std::collections::HashMap::new();
             let _ = conn
@@ -96,12 +134,26 @@ pub async fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmo_ipc::HoldDetails;
 
     #[test]
     fn holds_and_replies_notify_and_nothing_else_does() {
+        let spelled = for_event(&Event::Held {
+            token: "38e1b3fb".into(),
+            action: "run_in_terminal".into(),
+            details: Some(HoldDetails("Run in the terminal: echo <b>hi</b>".into())),
+        })
+        .unwrap();
+        assert_eq!(
+            spelled.1,
+            "Running a command — confirm with: cosmo confirm 38e1b3fb (all of it: cosmo status)\n\
+             Run in the terminal: echo <b>hi</b>"
+        );
+        assert_eq!(literal("a <b> & c"), "a &lt;b&gt; &amp; c");
         let held = for_event(&Event::Held {
             token: "38e1b3fb".into(),
             action: "run_in_terminal".into(),
+            details: None,
         })
         .unwrap();
         assert_eq!(held.0, "cosmo needs your confirmation");

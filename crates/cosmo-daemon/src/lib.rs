@@ -27,6 +27,7 @@ pub const HOLD_LIFETIME: std::time::Duration = std::time::Duration::from_secs(12
 
 mod ai_failure;
 pub mod engine;
+mod hold_details;
 pub mod lock;
 pub mod reflex;
 pub mod speech;
