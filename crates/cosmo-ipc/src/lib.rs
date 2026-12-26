@@ -417,6 +417,10 @@ pub enum TurnResult {
         /// What ran. `None` from a daemon too old to say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<HoldDetails>,
+        /// The task carries on: more events follow, ending in a reply, a new
+        /// hold or `Idle`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues: bool,
     },
     /// The turn was a whole-utterance confirm but no hold matched.
     ConfirmIgnored,
@@ -448,6 +452,10 @@ pub enum ConfirmOutcome {
         /// What ran. `None` from a daemon too old to say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<HoldDetails>,
+        /// The task carries on: more events follow, ending in a reply, a new
+        /// hold or `Idle`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continues: bool,
     },
     /// No pending hold with that token.
     Unknown,

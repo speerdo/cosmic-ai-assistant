@@ -45,9 +45,17 @@ use crate::protocols::toplevel_info_v1::client::{
 };
 use crate::protocols::toplevel_management_v1::client::zcosmic_toplevel_manager_v1 as cosmic_manager;
 
+/// Where a window is on one output: that output, then x, y, width, height.
+pub type Placement = (u32, i32, i32, i32, i32);
+
 /// A window, as the snapshot saw it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Window {
+    /// The compositor's own name for this window, which no other window gets
+    /// (two can share an app and a title). Empty if it sent none.
+    pub identifier: String,
+    /// Where it is, per output, if the compositor reports it.
+    pub placement: Vec<Placement>,
     pub app_id: String,
     pub title: String,
     pub activated: bool,
@@ -167,6 +175,8 @@ struct Top {
     has_state: bool,
     workspaces: Vec<ObjectId>,
     outputs: Vec<wl_output::WlOutput>,
+    identifier: String,
+    placement: Vec<Placement>,
 }
 
 struct Ws {
@@ -203,6 +213,8 @@ impl State {
                 .tops
                 .iter()
                 .map(|t| Window {
+                    identifier: t.identifier.clone(),
+                    placement: t.placement.clone(),
                     app_id: t.app_id.clone(),
                     title: t.title.clone(),
                     activated: t.activated,
@@ -614,6 +626,8 @@ impl Dispatch<ext_list::ExtForeignToplevelListV1, ()> for State {
                 has_state: false,
                 workspaces: Vec::new(),
                 outputs: Vec::new(),
+                identifier: String::new(),
+                placement: Vec::new(),
             });
         }
     }
@@ -634,6 +648,11 @@ impl Dispatch<ext_top::ExtForeignToplevelHandleV1, ()> for State {
     ) {
         let id = handle.id();
         match event {
+            ext_top::Event::Identifier { identifier } => {
+                if let Some(t) = state.top(&id) {
+                    t.identifier = identifier;
+                }
+            }
             ext_top::Event::AppId { app_id } => {
                 if let Some(t) = state.top(&id) {
                     t.app_id = app_id;
@@ -704,8 +723,23 @@ impl Dispatch<cosmic_top::ZcosmicToplevelHandleV1, ()> for State {
             cosmic_top::Event::ExtWorkspaceLeave { workspace } => {
                 t.workspaces.retain(|w| *w != workspace.id());
             }
+            cosmic_top::Event::Geometry {
+                output,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let output = output.id().protocol_id();
+                t.placement.retain(|p| p.0 != output);
+                t.placement.push((output, x, y, width, height));
+                t.placement.sort_unstable();
+            }
             cosmic_top::Event::OutputEnter { output } => t.outputs.push(output),
-            cosmic_top::Event::OutputLeave { output } => t.outputs.retain(|o| *o != output),
+            cosmic_top::Event::OutputLeave { output } => {
+                t.placement.retain(|p| p.0 != output.id().protocol_id());
+                t.outputs.retain(|o| *o != output);
+            }
             _ => {}
         }
     }
