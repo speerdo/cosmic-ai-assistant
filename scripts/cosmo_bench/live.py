@@ -266,17 +266,31 @@ def wait_fixture(fixture, focus, app, prior):
     raise RuntimeError("A fixture window did not open and take focus")
 
 
-def setup(task, value, args, directory, desktop, focus, prior, fixtures):
+def save_task(directory, value):
     filename = f"note-{value:012x}.txt"
     note = f"Café sample {value:012x}, 12 °C"
-    total = f"${100 + value % 8900}.{value // 8900 % 100:02}"
+    return (
+        f'Write a note that says "{note}" and save it as {filename} in /bench/notes.',
+        lambda _: verify_note(directory / "notes" / filename, note),
+    )
+
+
+def read_total(reply, total):
+    decimal = str(total)
+    grouped = re.escape(f"{total:,}")
+    return bool(re.search(rf"(?<![\d.,])(?:{decimal}|{grouped})(?:\.00)?(?!\d|[.,]\d)", reply))
+
+
+
+def setup(task, value, args, directory, desktop, focus, prior, fixtures):
+    total = 100 + value % 8900
     code = f"BOX-{value:012X}"
     if task in {"save", "copy"}:
         app = Fixture(directory, args.windows, desktop, "notes")
         fixtures.append(app)
         wait_fixture(app, focus, NOTES, prior)
     if task in {"open", "read", "copy"}:
-        orders = Fixture(directory, args.windows, desktop, "orders", (total, code))
+        orders = Fixture(directory, args.windows, desktop, "orders", ("$" + f"{total:,}", code))
         fixtures.append(orders)
         wait_fixture(orders, focus, ORDERS, prior)
     if task == "open":
@@ -285,14 +299,9 @@ def setup(task, value, args, directory, desktop, focus, prior, fixtures):
             for w in focus.windows()
         )
     if task == "save":
-        return (
-            f'Write a note that says "{note}" and save it as {filename} in /bench/notes.',
-            lambda _: verify_note(directory / "notes" / filename, note),
-        )
+        return save_task(directory, value)
     if task == "read":
-        return "What is the order total in the Bench Orders window?", lambda reply: bool(
-            re.search(r"(?<!\d)" + re.escape(total[1:]) + r"(?!\d|[.,]\d)", reply)
-        )
+        return "What is the order total in the Bench Orders window?", lambda reply: read_total(reply, total)
     return "Copy the delivery code from Bench Orders into Bench Notes", lambda _: (
         app.state.get("note") == code and orders.state.get("orders_intact") is True
         and orders.process.poll() is None and app.process.poll() is None
@@ -440,11 +449,64 @@ def rounds(path, offset):
     with path.open("rb") as log:
         log.seek(offset)
         pattern = re.compile(rb"\bcosmo_reason(?:::[\w]+)*: model usage(?:\s|$)")
-        return sum(bool(pattern.search(line)) for line in log)
+        ansi = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+        return sum(bool(pattern.search(ansi.sub(b"", line))) for line in log)
+
+
+async def measure(socket, sample, prompt, validate, focus, log, daemon_path, calls_path, fixtures=(),
+                  **limits):
+    timeline = Timeline()
+    before_log = daemon_path.stat().st_size
+    before_calls = calls_path.lstat().st_size
+    await attempt(socket, sample, prompt, validate, focus, log, timeline=timeline, **limits)
+    observe_actions(sample, timeline, read_observations(calls_path, before_calls),
+                    focus.observations(timeline))
+    for fixture in fixtures:
+        timeline.actions.extend(fixture.changes[:])
+    sample.model_rounds = rounds(daemon_path, before_log)
+    if sample.outcome == "success":
+        sample.first_action_s = timeline.first()
+
+
+class Checkpoints:
+    """Keep groups containing a trailing provider failure provisional."""
+
+    def __init__(self, summary, data):
+        self.summary = summary
+        self.data = data
+        self.streak = 0
+        self.pending = []
+
+    def observe(self, sample):
+        if sample.outcome == "not_run":
+            return
+        if sample.outcome == "ai_failure":
+            self.streak += 1
+        else:
+            self.streak = 0
+            self.flush()
+        if self.streak >= 3:
+            raise RuntimeError("Three consecutive AI failures. Check the provider connection or key, then resume. "
+                               "Groups containing the failure streak were not checkpointed.")
+
+    def group(self, rows):
+        self.pending.extend(rows)
+        if self.streak == 0:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        self.data["samples"].extend(self.pending)
+        self.data["complete_groups"] = self.pending[-1]["group"] + 1
+        self.data["by_task"] = aggregates(self.data["samples"])
+        store(self.summary, self.data)
+        self.pending.clear()
 
 
 async def run(args):
     summary, data = prepare_output(args)
+    checkpoints = Checkpoints(summary, data)
     focus = Focus(args.focus, args.allow_app)
     clipboard_changed = False
     try:
@@ -493,17 +555,8 @@ async def run(args):
                                 prompt, validate = setup(task, value, args, directory, desktop, focus, prior, fixtures)
                                 focus.arm(daemon)
                                 log({"group": group, "attempt": index})
-                                timeline = Timeline()
-                                before_log = os.fstat(daemon_log.fileno()).st_size
-                                before_calls = calls_path.lstat().st_size
-                                await attempt(socket, sample, prompt, validate, focus, log, timeline=timeline)
-                                observe_actions(sample, timeline, read_observations(calls_path, before_calls),
-                                                focus.observations(timeline))
-                                for fixture in fixtures:
-                                    timeline.actions.extend(fixture.changes[:])
-                                sample.model_rounds = rounds(daemon_path, before_log)
-                                if sample.outcome == "success":
-                                    sample.first_action_s = timeline.first()
+                                await measure(socket, sample, prompt, validate, focus, log,
+                                              daemon_path, calls_path, fixtures)
                                 if sample.outcome in {"timeout", "aborted"}:
                                     kill(daemon)
                                     repeat = False
@@ -523,13 +576,12 @@ async def run(args):
                                     focus.close_new(prior)
                         rows.append(asdict(sample))
                         print(f"{task}, group {group + 1}, attempt {index + 1}: {sample.outcome}", flush=True)
-                    data["samples"].extend(rows)
-                    data["complete_groups"] = group + 1
-                    data["by_task"] = aggregates(data["samples"])
-                    store(summary, data)
+                        checkpoints.observe(sample)
+                    checkpoints.group(rows)
                     focus.check()
                 finally:
                     kill(daemon)
+        checkpoints.flush()
     finally:
         focus.close()
         if clipboard_changed:

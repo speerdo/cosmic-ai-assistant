@@ -19,7 +19,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 | --- | --- | --- |
 | Open an app | "Open Bench Notes" | a new window of that app exists and has focus |
 | Save a note | "Write a note that says '…' and save it as `<name>.txt` in `<bench folder>`" | the file has exactly that text; one final line break is allowed. The text includes non-ASCII characters, such as "café, 12 °C" |
-| Read a value | "What is the order total in the Bench Orders window?" | the reply contains the value. It is only drawn in the window: not in its title, a file, the arguments or the environment |
+| Read a value | "What is the order total in the Bench Orders window?" | the reply contains the whole-dollar value, with or without thousands separators. It is only drawn in the window: not in its title, a file, the arguments or the environment |
 | Copy between apps | "Copy the delivery code from Bench Orders into Bench Notes" | the field in Bench Notes has exactly the code, and Bench Orders is unchanged |
 
 - **Any route counts.** If Cosmo saves the note through the terminal, that's a success. Record which tools it used.
@@ -30,6 +30,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 
 - A **group** is a fresh `cosmod`, then three attempts at one task: one cold, two warm. The default is 5 groups per task, so 60 attempts. Groups of different tasks alternate. A run can stop and resume at a group boundary.
 - An attempt has 120 s, not counting time spent waiting for the user. After a timeout, stop that `cosmod`, count the timeout, mark the rest of the group as not run, and go on to the next group.
+- After three consecutive AI failures, stop and leave the groups containing those failures uncheckpointed. A resumed run repeats those groups.
 - An attempt is over when the state has been `Idle` for 2 s with no hold waiting. The end time is the moment it became `Idle`. This also covers PR #10, where a task carries on after `cosmo confirm` answers.
 - Provider and model are required arguments and are saved with the results. There's no default.
 
@@ -42,7 +43,7 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - **Where the input goes:** a window named in the arguments must be a bench window. If no window is named, a bench window must have focus at the moment of approval. Arguments that name a terminal are refused.
 - `type_text`, `set_value`: any text without a control character.
 - `press_key`: any key or combination without Super or Alt, and no function, Print Screen or media keys, because the compositor takes those.
-- `click`, `scroll`, `perform_action`: approved under the rule above. Pointer coordinates also need a named bench window. `drag` can't name a window, so it's refused.
+- Pointer input requires a provable fixture destination. Refuse coordinate calls when window position is unknown, along with cached accessibility-element calls whose destination cannot be tied to a bench window. Refuse drags because they cannot name a window.
 - `clipboard_get`: approved in the copy task only. The harness puts its own text on the clipboard before each attempt.
 - Everything else is refused, including every held terminal command. The gate already lets ordinary commands such as `printf … > file` run unheld.
 - Refusals are cancelled, recorded with the reason, and counted apart: "no window named" isn't the same as "named a window outside the bench".
@@ -58,12 +59,12 @@ Each attempt sends one typed request (`Command::Say`) and no follow-up. Values a
 - **Run `cosmod` and everything it starts inside bubblewrap.** The file system is read-only, the home folder is replaced by an empty private one, and only the bench folder can be written. The desktop agent, the bench programs and the devices they need are added back, read-only where possible. This keeps an ordinary terminal command away from the user's files, even by absolute path. It's a guard against accidents, not a security boundary: the session bus is still reachable.
 - Give it its own process namespace. The tmux server and launched apps leave `cosmod`'s process group, so killing the group would miss them; ending the namespace stops them all.
 - If bubblewrap is missing or can't start on the machine, refuse to run. There's no unsandboxed fallback.
-- Give it its own socket, config, state and notes. The installed Cosmo, its config and its history stay untouched. The socket and `lock.rs`'s uid lookup both come from `XDG_RUNTIME_DIR`, so its last part must still be the uid. Only the sockets that `cosmod` and the desktop agent need are added to the private one.
-- `tmux -S cosmo` is a socket path relative to the working directory, so a private working directory is enough to separate it.
+- Give it its own socket, config, state and notes. The installed Cosmo, its config and its history stay untouched. The socket and `lock.rs`'s uid lookup both come from `XDG_RUNTIME_DIR`, so its last part must still be the uid. Only the sockets that `cosmod` and the desktop agent need are added to the private one. The system resolver configuration is available read-only inside the sandbox.
+- `tmux -S cosmo` is a socket path relative to the working directory, so a private working directory is enough to separate it. The benchmark uses Bash for its panes.
 - Start it from a short list of environment variables. `COSMO_API_KEY`, `OPENAI_API_KEY` and `COSMO_API_BASE` are never passed on.
 - The harness never reads, prints or stores an API key. `cosmod` gets its own from the Secret Service, as usual.
 - Refuse to start if a window that isn't a bench window is open, unless its app id was allowed on the command line. Never print window titles.
-- Watch focus throughout. If a window that isn't a bench window or one Cosmo opened in this attempt gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run. Do the same if the focus feed is lost. No focused window at all is normal, for example before the first one opens: it doesn't stop the run, but nothing that needs focus is approved. Input can land before the compositor reports a change, so record the time from the event to the kill.
+- Watch focus throughout. If any non-benchmark window gets focus, kill `cosmod` at once, mark the attempt as aborted and stop the run. Do the same if the focus feed is lost. No focused window at all is normal, for example before the first one opens: it doesn't stop the run, but nothing that needs focus is approved. Input can land before the compositor reports a change, so record the time from the event to the kill.
 - Any key press or click by the user can't be told apart reliably, so say at the start: hands off until it finishes, and Ctrl-C stops everything.
 - The run replaces the clipboard. Say so before starting, and clear it at the end.
 - Close only windows that were opened during the attempt. If one won't close, stop the run.
@@ -88,7 +89,7 @@ The raw log (requests, replies, tool arguments) can name real windows, so it sta
 
 - Branch `caa5-live-bench` from `5cae17d`; the PR targets main and stays a draft until PR #9 merges.
 - Prefer a small new crate or examples over changes to the daemon. If the daemon has to change, ask Keel first: the baseline must be the code users have.
-- **Tests, without a desktop:** a fake `cosmod` on a socket plays back each ending (success, hold approved, hold refused, no `details`, timeout, carrying on after approval, unknown event, AI failure). Also test the seed, the approval rules, the focus stop, resume, and that the summary never contains a title, reply or argument.
+- **Tests, without a desktop:** a fake `cosmod` on a socket plays back each ending (success, hold approved, hold refused, no `details`, timeout, carrying on after approval, unknown event, AI failure). Also test the seed, the approval rules, the focus stop, resume, and that the summary never contains a title, reply or argument. If the core daemon binary is present, run a sandboxed save attempt with a localhost fake model server and the repository’s fake desktop agent.
 - **Separate commit, from Plumb's review of PR #3,** in `bench_replay.rs`: keep feeding the ring until after `Trigger::Release`, so speech near release doesn't wait the full 200 ms `MAX_TAIL`; and don't leave the `try_recv` loop on `Lagged`, which can lose `Event::Usage`.
 - **Gates:** `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings`, and again with `--features ears`; `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent cargo test --workspace`. One target folder per worktree.
 - The Thelio has no COSMIC session, so the hand-in lists what still has to be tried on one.

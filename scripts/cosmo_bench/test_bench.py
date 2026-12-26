@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import os
@@ -9,10 +11,12 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 import approvals
-from live import Focus, aggregates, compare, kill, plan, prepare_output, rounds, store, verify_note
-from sandbox import command, prepare
+from live import (Checkpoints, Focus, aggregates, compare, connect, kill, measure, plan,
+                  prepare_output, read_total, rounds, save_task, store, verify_note)
+from sandbox import command, daemon_command, prepare
 from trial import ProtocolError, Sample, Timeline, attempt, observe_actions
 
 
@@ -237,6 +241,15 @@ class Safety(unittest.TestCase):
                 link.symlink_to(outside)
                 self.assertFalse(verify_note(link / "note.txt", "café"))
 
+    def test_resolver_and_bash_in_sandbox(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "run"
+            prepare(directory)
+            result = subprocess.run(command(directory, ["/bin/bash", "-ec",
+                                     'test "$SHELL" = /bin/bash; cat /etc/resolv.conf']),
+                                    capture_output=True, check=True, timeout=5)
+            self.assertEqual(result.stdout, Path("/etc/resolv.conf").read_bytes())
+
     def test_real_home_is_hidden_and_bench_writable(self):
         with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory(dir=Path.home()) as home:
             directory = Path(temp) / "run"
@@ -364,13 +377,138 @@ class Observation(unittest.TestCase):
     def test_rounds_are_counted_from_reasoner_info_lines(self):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "daemon.log"
-            log.write_text("INFO cosmo_reason: model usage status=200 OK\n" * 2
-                           + "WARN other: model usage\n")
+            plain = b"2026-12-26T13:55:00Z  INFO cosmo_reason: model usage status=200 OK remaining_requests=None remaining_tokens=None\n"
+            colored = (b"\x1b[2m2026-12-26T13:55:00.293641Z\x1b[0m \x1b[32m INFO\x1b[0m "
+                       b"\x1b[2mcosmo_reason\x1b[0m\x1b[2m:\x1b[0m model usage "
+                       b"\x1b[3mstatus\x1b[0m\x1b[2m=\x1b[0m200 OK\n")
+            log.write_bytes(colored + plain + b"WARN other: model usage\n")
             self.assertEqual(rounds(log, 0), 2)
-            self.assertEqual(rounds(log, len(log.read_bytes().splitlines()[0]) + 1), 1)
+            self.assertEqual(rounds(log, len(colored)), 1)
+
+
+class ModelServer(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.requests += 1
+        message = {"role": "assistant", "content": "The note is saved."}
+        finish = "stop"
+        if self.server.requests == 1:
+            filename = "/bench/notes/note-00000000002a.txt"
+            note = "Café sample 00000000002a, 12 °C"
+            message = {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "call-save", "type": "function",
+                                "function": {"name": "run_in_terminal", "arguments": json.dumps({
+                                    "command": f"printf '%s' {shlex.quote(note)} > {filename}",
+                                })}}],
+            }
+            finish = "tool_calls"
+        body = json.dumps({
+            "id": "caa5-response", "object": "chat.completion", "model": "fake-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class RealDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_save_through_sandboxed_cosmod_and_local_fake_provider(self):
+        root = Path(__file__).resolve().parents[2]
+        binary = root / "target/debug/cosmod"
+        if not binary.is_file():
+            self.skipTest("build a core cosmod with cargo build -p cosmo-daemon first")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ModelServer)
+        server.requests = 0
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp) / "run"
+                prepare(directory)
+                agent = Path(temp) / "fake-agent"
+                agent.write_bytes((root / "crates/cosmo-mcp/tests/fake_agent.py").read_bytes())
+                agent.chmod(0o700)
+                args = SimpleNamespace(cosmod=binary, windows="/usr/bin/true", agent=agent,
+                                       provider="openai", model="fake-model")
+                # Only this desktop-free test sets provider overrides. The
+                # runner sources its child environment from user_sockets().
+                desktop = ({}, {"COSMO_API_BASE": f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                                "COSMO_API_KEY": "bench-placeholder"})
+                argv = daemon_command(directory, args, desktop)
+                socket = directory / "ipc/cosmo.sock"
+                daemon_path = Path(temp) / "daemon.log"
+                wire = []
+                with daemon_path.open("wb") as output:
+                    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+                    try:
+                        focus = Mock()
+                        focus.observations.return_value = lambda _: []
+                        await connect(socket, process, focus)
+                        sample = Sample("save", 0, 0)
+                        prompt, verify = save_task(directory, 42)
+                        await measure(socket, sample, prompt, verify, focus, wire.append, daemon_path,
+                                      directory / "calls.jsonl", limit=15, idle_for=0.1)
+                        self.assertEqual(sample.outcome, "success", (wire, daemon_path.read_text()))
+                        self.assertTrue(verify(""))
+                        self.assertEqual(server.requests, 2)
+                        self.assertEqual(sample.model_rounds, 2)
+                        self.assertNotIn(b"\x1b[", daemon_path.read_bytes())
+                        self.assertEqual(sample.tool_calls, {"run_in_terminal": 1})
+                        self.assertIsNotNone(sample.first_action_s)
+                    finally:
+                        kill(process)
+        finally:
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+            thread.join(timeout=2)
 
 
 class Results(unittest.TestCase):
+    def test_whole_dollar_reply_variants(self):
+        for text in ["The total is $1,234.", "1234 dollars", "1,234.00", "The order total is 1234."]:
+            self.assertTrue(read_total(text, 1234), text)
+        for text in ["12,341", "1,234.01", "1234.50", "12.1234", "11,234", "one thousand two hundred"]:
+            self.assertFalse(read_total(text, 1234), text)
+
+    def test_cross_group_provider_failure_streak_is_retried(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "summary.json"
+            state = {"samples": [], "complete_groups": 0}
+            checkpoint = Checkpoints(path, state)
+            clean = [Sample("save", 0, index, "success") for index in range(3)]
+            for sample in clean:
+                checkpoint.observe(sample)
+            checkpoint.group([asdict(sample) for sample in clean])
+            trailing = [Sample("read", 1, index, outcome) for index, outcome in
+                        enumerate(("success", "success", "ai_failure"))]
+            for sample in trailing:
+                checkpoint.observe(sample)
+            checkpoint.group([asdict(sample) for sample in trailing])
+            checkpoint.observe(Sample("copy", 2, 0, "ai_failure"))
+            with self.assertRaisesRegex(RuntimeError, "Three consecutive AI failures"):
+                checkpoint.observe(Sample("copy", 2, 1, "ai_failure"))
+            stored = json.loads(path.read_text())
+            self.assertEqual(stored["complete_groups"], 1)
+            self.assertEqual(stored["samples"], [asdict(sample) for sample in clean])
+
+    def test_success_resets_provider_streak(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "summary.json"
+            checkpoint = Checkpoints(path, {"samples": [], "complete_groups": 0})
+            failed = Sample("copy", 0, 0, "ai_failure")
+            checkpoint.observe(failed)
+            checkpoint.observe(failed)
+            checkpoint.observe(Sample("copy", 0, 2, "success"))
+            checkpoint.observe(failed)
+            self.assertEqual(checkpoint.streak, 1)
+
     def test_seed_and_pairing(self):
         runs = list(plan(42, 3))
         self.assertEqual(runs, list(plan(42, 3)))

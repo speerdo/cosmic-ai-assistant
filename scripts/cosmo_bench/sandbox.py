@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path("/bench")
+SYSTEM_TREES = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc")
 WRAPPERS = Path(__file__).resolve().with_name("wrappers")
 RUNTIME = Path("/run/user") / str(os.getuid())
 
@@ -73,6 +74,19 @@ def user_sockets():
     return sockets, env
 
 
+def resolver_mount():
+    """Expose the resolver file when its symlink leaves a mounted system tree."""
+    config = Path("/etc/resolv.conf")
+    source = config.resolve(strict=True)
+    target = config
+    while any(target.is_relative_to(tree) for tree in SYSTEM_TREES):
+        if not target.is_symlink():
+            return []
+        target = Path(os.path.normpath(target.parent / target.readlink()))
+    return ["--ro-bind", str(source), str(target)]
+
+
+
 def command(directory, inner, mounts=None, sockets=None, display=None, runtime=None):
     directory = Path(directory).resolve(strict=True)
     # Mount system directories individually. This also hides alternate
@@ -82,7 +96,7 @@ def command(directory, inner, mounts=None, sockets=None, display=None, runtime=N
             "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
             "--tmpfs", "/dev/shm", "--dir", "/home", "--dir", "/var",
             "--dir", str(RUNTIME), "--bind", str(directory), str(ROOT)]
-    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"):
+    for path in SYSTEM_TREES:
         if Path(path).exists():
             argv += ["--ro-bind", path, path]
     # GUI libraries need render devices. Input is routed through the
@@ -100,12 +114,13 @@ def command(directory, inner, mounts=None, sockets=None, display=None, runtime=N
     argv += ["--bind", str(runtime), str(RUNTIME)]
     for target, source in (sockets or {}).items():
         argv += ["--ro-bind", str(source), str(target)]
+    argv += resolver_mount()
     env = {
         "HOME": "/bench/home", "XDG_CONFIG_HOME": "/bench/config",
         "XDG_STATE_HOME": "/bench/state", "XDG_DATA_HOME": "/bench/data",
         "XDG_DATA_DIRS": "/bench/data", "XDG_CACHE_HOME": "/bench/cache",
         "XDG_RUNTIME_DIR": str(RUNTIME), "PATH": "/bench-node:/usr/bin:/bin",
-        "SHELL": "/bin/sh", "LANG": "C.UTF-8", **(display or {}),
+        "SHELL": "/bin/bash", "NO_COLOR": "1", "LANG": "C.UTF-8", **(display or {}),
     }
     if os.environ.get("XDG_SESSION_ID"):
         env["XDG_SESSION_ID"] = os.environ["XDG_SESSION_ID"]
