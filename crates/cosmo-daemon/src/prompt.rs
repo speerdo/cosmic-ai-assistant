@@ -68,6 +68,26 @@ impl ToolHost for GuardedTools {
         tool: &str,
         args: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> {
+        self.dispatch(tool, args, false)
+    }
+}
+
+impl GuardedTools {
+    // Only the daemon's local confirmation path has this method. The
+    // reasoner receives a dyn ToolHost and cannot opt out via arguments.
+    pub(crate) fn execute_approved(
+        &self,
+        parked: &cosmo_gate::ParkedCall,
+    ) -> futures::future::BoxFuture<'_, String> {
+        self.dispatch(&parked.tool, parked.args.clone(), true)
+    }
+
+    fn dispatch(
+        &self,
+        tool: &str,
+        args: Value,
+        approved: bool,
+    ) -> futures::future::BoxFuture<'_, String> {
         if !matches!(
             tool,
             "click"
@@ -92,7 +112,7 @@ impl ToolHost for GuardedTools {
             let Ok(permit) = turns.try_read_owned() else {
                 return "Input blocked while editing.".into();
             };
-            if !gate.pending().is_empty() {
+            if !approved && !gate.pending().is_empty() {
                 return "Input blocked during approval.".into();
             }
             // Start in the caller's poll, so cancellation cannot leave
@@ -564,6 +584,8 @@ mod tests {
             assert!(tools.execute(name, Value::Null).await.contains("editing"));
         }
         let token = gate.park("click", serde_json::json!({}), "click".into());
+        let parked = gate.pending().pop().unwrap();
+        assert!(tools.execute_approved(&parked).await.contains("editing"));
         for phrase in [" ", "yes please", "Confirm!", "do it"] {
             c.submit(id, phrase).await;
             let PromptNotice::Show {

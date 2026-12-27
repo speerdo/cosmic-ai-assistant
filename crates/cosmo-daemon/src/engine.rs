@@ -236,7 +236,7 @@ pub struct Engine {
     lock_mode: LockMode,
     logind: Option<LogindLock>,
     /// Combined agent + native tool host (None until the agent connects).
-    tools: Mutex<Option<Arc<dyn ToolHost>>>,
+    tools: Mutex<Option<Arc<crate::prompt::GuardedTools>>>,
     /// How many agent tools that host carries, for `doctor`.
     agent_tools: std::sync::atomic::AtomicUsize,
     /// Conversation history for the reasoning loop (compacted per turn by
@@ -1331,7 +1331,7 @@ impl Engine {
         }
         if let ConfirmResult::Executed(parked) = confirm {
             self.set_state(State::Acting);
-            let summary = self.execute_parked(&parked.tool, &parked.args).await;
+            let summary = self.execute_parked(&parked).await;
             let _ = self.events.send(Event::HoldResolved {
                 token: parked.token.clone(),
                 executed: true,
@@ -1552,7 +1552,7 @@ impl Engine {
         match result {
             ConfirmResult::Executed(parked) => {
                 self.set_state(State::Acting);
-                let summary = self.execute_parked(&parked.tool, &parked.args).await;
+                let summary = self.execute_parked(&parked).await;
                 let _ = self.events.send(Event::HoldResolved {
                     token: parked.token.clone(),
                     executed: true,
@@ -1580,13 +1580,13 @@ impl Engine {
     /// Execute a parked (confirmed) call through the same tool host the loop
     /// uses. Sensitive tools still respect the lock policy: the gate denied
     /// them at park time, so anything parked here passed Surface A/B.
-    async fn execute_parked(&self, tool: &str, args: &serde_json::Value) -> String {
+    async fn execute_parked(&self, parked: &cosmo_gate::ParkedCall) -> String {
         let Some(tools) = self.tools.lock().unwrap().clone() else {
             return "agent not connected".into();
         };
         tools
-            .execute(tool, args.clone())
-            .instrument(tracing::info_span!("tool", tool = %tool, confirmed = true))
+            .execute_approved(parked)
+            .instrument(tracing::info_span!("tool", tool = %parked.tool, confirmed = true))
             .await
     }
 }
@@ -1775,3 +1775,6 @@ mod tests {
         assert_eq!(tail_start(&[], 5), 0);
     }
 }
+
+#[cfg(test)]
+mod multiple_approvals;
