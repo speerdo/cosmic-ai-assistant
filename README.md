@@ -44,6 +44,15 @@ The applet's popup also lets you pause listening, quit cosmo (**Quit cosmo**) an
 
 The goal is not another chatbot with a mic glued on. The goal is a Jarvis: fast enough that commands feel like reflexes, honest enough that it never runs anything scary without asking, and polished enough that it looks like it belongs on COSMIC. It speaks in a voice *you* picked, including an actual accent rather than the five voices an API decided to offer.
 
+## Type to Cosmo on COSMIC
+
+Choose **Type to Cosmo** in the panel applet, or bind `cosmo prompt` to a keyboard shortcut in COSMIC Settings. The daemon and overlay must both be up to date. Open the box while Cosmo is idle and unpaused.
+
+- **Enter** or **Send** closes the box. Cosmo checks the original window before it starts. If the window changed or closed, the draft reopens. Retry checks the same window. To choose another one, click it and open the box again.
+- **Click away** to keep a draft in memory. **Esc** or **×** discards it. Lock, sleep and daemon disconnection also clear hidden drafts.
+- **On an empty desktop**, try “Open Firefox.” The request has no target. Screen and input tools still require a verified unlocked session.
+- **Approvals stay separate.** The box cannot confirm actions. Use the approval card or hold the trigger key and say “confirm.”
+
 ## What you can ask it
 
 Hold Right Ctrl and speak, or say "Cosmo, ..." with the wake word on.

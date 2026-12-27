@@ -54,6 +54,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
     },
+    /// Open the floating typing box (bind this command to a COSMIC shortcut).
+    Prompt,
     /// Submit a user turn (prints events as they happen).
     Say { text: String },
     /// Confirm a held action by token (executes locally, no model).
@@ -250,6 +252,7 @@ async fn exchange(
         cmd: match cmd {
             Cmd::Status => Command::Status,
             Cmd::Doctor => Command::Doctor,
+            Cmd::Prompt => Command::Prompt,
             Cmd::Say { text } => Command::Say { text },
             Cmd::Confirm { token } => Command::Confirm { token },
             Cmd::Cancel { token } => Command::Cancel { token },
@@ -517,6 +520,7 @@ fn render(response: Response) -> i32 {
                 1
             }
         }
+        Response::PromptOpened => 0,
         Response::Said { result } => match result {
             TurnResult::Completed { reply, held } => {
                 println!("{reply}");

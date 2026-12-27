@@ -41,6 +41,7 @@ fn main() -> cosmic::iced::Result {
 struct Applet {
     core: Core,
     popup: Option<Id>,
+    prompt_after_close: Option<Id>,
     connected: bool,
     state: State,
     paused: bool,
@@ -84,6 +85,7 @@ enum Message {
     Update(Update),
     Surface(cosmic::surface::Action<Message>),
     PopupClosed(Id),
+    Prompt(Id),
     SetPaused(bool),
     ToggleVoices,
     ToggleStatus,
@@ -209,9 +211,15 @@ impl cosmic::Application for Applet {
                 }
                 return surface;
             }
-            Message::PopupClosed(id) => {
+            Message::Prompt(id) => {
                 if self.popup == Some(id) {
-                    self.popup = None;
+                    self.prompt_after_close = Some(id);
+                    return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)));
+                }
+            }
+            Message::PopupClosed(id) => {
+                if self.finish_popup(id) {
+                    return request(Command::Prompt);
                 }
             }
             Message::SetPaused(paused) => {
@@ -403,6 +411,14 @@ impl cosmic::Application for Applet {
 }
 
 impl Applet {
+    fn finish_popup(&mut self, id: Id) -> bool {
+        if self.popup != Some(id) {
+            return false;
+        }
+        self.popup = None;
+        self.prompt_after_close.take() == Some(id)
+    }
+
     fn icon(&self) -> &'static str {
         match (self.connected, self.paused, self.state) {
             (false, _, _) => "microphone-disabled-symbolic",
@@ -855,6 +871,9 @@ impl Applet {
             col = col.push(widget::divider::horizontal::default());
             return col.push(self.power_section()).into();
         }
+        if let Some(id) = self.popup {
+            col = col.push(button::standard("Type to Cosmo").on_press(Message::Prompt(id)));
+        }
         col = col.push(
             Row::new()
                 .align_y(Alignment::Center)
@@ -1048,4 +1067,22 @@ fn request(cmd: Command) -> Task<Message> {
         },
         |r| cosmic::Action::App(Message::Reply(r)),
     )
+}
+
+#[test]
+fn only_the_requested_popup_close_opens_the_editor_once() {
+    use cosmic::Application;
+    let id = Id::unique();
+    let mut app = Applet {
+        popup: Some(id),
+        ..Default::default()
+    };
+    assert!(!app.finish_popup(id));
+    app.popup = Some(id);
+    drop(app.update(Message::Prompt(Id::unique())));
+    assert_eq!(app.prompt_after_close, None);
+    drop(app.update(Message::Prompt(id)));
+    assert!(!app.finish_popup(Id::unique()));
+    assert!(app.finish_popup(id));
+    assert!(!app.finish_popup(id));
 }

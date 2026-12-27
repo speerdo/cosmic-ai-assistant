@@ -37,6 +37,8 @@ const POLL: Duration = Duration::from_millis(100);
 pub struct Tracker {
     /// A lock signal arrived and hasn't been cleared by a fresh activation.
     pending_lock: bool,
+    // A lock followed by a quick unlock must invalidate even hidden drafts.
+    reset: Option<tokio::sync::watch::Sender<()>>,
     /// Since that signal, a moment with no active window was seen.
     saw_inactive: bool,
     /// The last window reading: `Some(true)` = a window is active.
@@ -47,8 +49,29 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    pub(crate) fn resets(&mut self) -> tokio::sync::watch::Receiver<()> {
+        self.reset
+            .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+
+    fn clear_drafts(&self) {
+        if let Some(reset) = &self.reset {
+            reset.send_replace(());
+        }
+    }
+
+    pub(crate) fn prompt_available(&self) -> bool {
+        !self.signals_lost && !self.pending_lock && self.active.is_some()
+    }
+
+    pub(crate) fn permits_prompt(&self, has_target: bool) -> bool {
+        self.prompt_available() && self.active == Some(has_target)
+    }
+
     /// logind said Lock (or the machine is about to sleep).
     pub fn lock_signal(&mut self) -> LockState {
+        self.clear_drafts();
         self.pending_lock = true;
         self.saw_inactive = false;
         self.state()
@@ -57,6 +80,9 @@ impl Tracker {
     /// A window reading: `Ok(true)` some window is activated, `Ok(false)`
     /// none is, `Err` the compositor couldn't be asked.
     pub fn windows(&mut self, reading: Result<bool, ()>) -> LockState {
+        if reading.is_err() {
+            self.clear_drafts();
+        }
         self.active = reading.ok();
         match self.active {
             Some(false) if self.pending_lock => self.saw_inactive = true,
@@ -71,6 +97,7 @@ impl Tracker {
 
     /// logind's signal stream ended: fail closed from now on.
     pub fn lose_signals(&mut self) -> LockState {
+        self.clear_drafts();
         self.signals_lost = true;
         self.state()
     }

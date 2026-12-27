@@ -455,6 +455,36 @@ impl WindowControl {
     }
 }
 
+/// Identity is scoped to a live connection. ObjectId includes the generation,
+/// unlike a numeric Wayland id, app id, title or index in a changing list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusTarget {
+    handle: ObjectId,
+    pub app_id: String,
+}
+
+impl WindowService {
+    /// Synchronize before making a focus-sensitive decision. Incomplete or
+    /// ambiguous focus must never be interpreted as an empty desktop.
+    pub fn prompt_target(&self) -> anyhow::Result<Option<FocusTarget>> {
+        self.call(|c| {
+            c.finish()?;
+            if c.state.tops.iter().any(|t| !t.has_state) {
+                bail!("incomplete window state");
+            }
+            let mut active = c.state.tops.iter().filter(|t| t.activated);
+            let target = active.next().map(|t| FocusTarget {
+                handle: t.ext.id(),
+                app_id: t.app_id.clone(),
+            });
+            if active.next().is_some() {
+                bail!("ambiguous focus");
+            }
+            Ok(target)
+        })?
+    }
+}
+
 /// Window verbs over a persistent connection (see the module docs). Cheap
 /// to share behind an `Arc`; dropping it stops the thread.
 pub struct WindowService {

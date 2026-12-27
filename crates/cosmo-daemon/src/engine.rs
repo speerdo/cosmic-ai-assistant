@@ -222,11 +222,12 @@ impl Reasoning {
 }
 
 pub struct Engine {
+    pub(crate) prompt: crate::prompt::Prompt,
     cfg: Config,
     gate: Arc<Gate>,
     events: broadcast::Sender<Event>,
     state: Arc<StateCell>,
-    paused: AtomicBool,
+    pub(crate) paused: AtomicBool,
     version: &'static str,
     /// Lock policy mode from findings §L: `Logind` on GNOME (hint flips),
     /// `DenyAll` on COSMIC (logind stays `no` even when locked — upstream
@@ -235,7 +236,7 @@ pub struct Engine {
     lock_mode: LockMode,
     logind: Option<LogindLock>,
     /// Combined agent + native tool host (None until the agent connects).
-    tools: Mutex<Option<Arc<dyn ToolHost>>>,
+    tools: Mutex<Option<Arc<crate::prompt::GuardedTools>>>,
     /// How many agent tools that host carries, for `doctor`.
     agent_tools: std::sync::atomic::AtomicUsize,
     /// Conversation history for the reasoning loop (compacted per turn by
@@ -270,7 +271,7 @@ pub struct Engine {
     sign_in: Mutex<Option<tokio::task::AbortHandle>>,
     /// COSMIC's lock state, tracked live (`crate::lock`) once started. It
     /// sets the gate itself; without it COSMIC stays deny-all.
-    lock_tracker: OnceLock<Arc<Mutex<crate::lock::Tracker>>>,
+    pub(crate) lock_tracker: OnceLock<Arc<Mutex<crate::lock::Tracker>>>,
 }
 
 impl Engine {
@@ -281,6 +282,7 @@ impl Engine {
             _ => LockMode::LogindHint,
         };
         Self {
+            prompt: Default::default(),
             ai: Arc::new(Reasoning {
                 reasoning_cfg: Mutex::new(cfg.clone()),
                 recovery: Mutex::default(),
@@ -595,7 +597,11 @@ impl Engine {
     /// this with the MCP agent; tests pass a fake.
     pub fn attach_tools(&self, host: Arc<dyn ToolHost>, agent_tool_count: usize) {
         self.agent_tools.store(agent_tool_count, Ordering::SeqCst);
-        *self.tools.lock().unwrap() = Some(host);
+        *self.tools.lock().unwrap() = Some(Arc::new(crate::prompt::GuardedTools {
+            host,
+            turns: self.prompt.turns.clone(),
+            gate: self.gate.clone(),
+        }));
     }
 
     /// On COSMIC, track the lock from logind's signals and the compositor
@@ -655,7 +661,7 @@ impl Engine {
         self.state.set(state);
     }
 
-    fn state(&self) -> State {
+    pub(crate) fn state(&self) -> State {
         self.state.get()
     }
 
@@ -709,6 +715,10 @@ impl Engine {
         match cmd {
             Command::Status => Response::Status(self.status()),
             Command::Doctor => Response::Doctor(self.doctor().await),
+            Command::Prompt => self.prompt.open().await,
+            Command::WatchPrompt | Command::ClosePrompt => Response::Error {
+                message: "Expected an overlay connection".into(),
+            },
             Command::Say { text } => self.say(text).await,
             Command::Confirm { token } => self.confirm(token).await,
             Command::Cancel { token } => {
@@ -1245,7 +1255,7 @@ impl Engine {
     }
 
     /// A typed turn (`cosmo say`).
-    async fn say(&self, text: String) -> Response {
+    pub(crate) async fn say(&self, text: String) -> Response {
         Response::Said {
             result: self.utterance(text, UtteranceSource::Typed).await,
         }
@@ -1291,6 +1301,11 @@ impl Engine {
 
     /// One user turn, typed or spoken. Confirmation and reflexes stay local.
     pub async fn utterance(&self, text: String, source: UtteranceSource) -> TurnResult {
+        let Ok(_turn) = self.prompt.turns.try_read() else {
+            return TurnResult::Failed {
+                reason: "Close the typing box first.".into(),
+            };
+        };
         if self.paused.load(Ordering::SeqCst) {
             return self.local_failure(source, "daemon is paused (cosmo toggle to resume)");
         }
@@ -1316,7 +1331,7 @@ impl Engine {
         }
         if let ConfirmResult::Executed(parked) = confirm {
             self.set_state(State::Acting);
-            let summary = self.execute_parked(&parked.tool, &parked.args).await;
+            let summary = self.execute_parked(&parked).await;
             let _ = self.events.send(Event::HoldResolved {
                 token: parked.token.clone(),
                 executed: true,
@@ -1526,13 +1541,18 @@ impl Engine {
     /// [`Gate::same_response_verdict`], which escalates to Deny before
     /// anything is ever parked.
     async fn confirm(&self, token: String) -> Response {
+        let Ok(_turn) = self.prompt.turns.try_read() else {
+            return Response::Error {
+                message: "Close the typing box first.".into(),
+            };
+        };
         self.interrupt_speech();
         self.gate.begin_turn();
         let result = self.gate.confirm_token(&token);
         match result {
             ConfirmResult::Executed(parked) => {
                 self.set_state(State::Acting);
-                let summary = self.execute_parked(&parked.tool, &parked.args).await;
+                let summary = self.execute_parked(&parked).await;
                 let _ = self.events.send(Event::HoldResolved {
                     token: parked.token.clone(),
                     executed: true,
@@ -1560,13 +1580,13 @@ impl Engine {
     /// Execute a parked (confirmed) call through the same tool host the loop
     /// uses. Sensitive tools still respect the lock policy: the gate denied
     /// them at park time, so anything parked here passed Surface A/B.
-    async fn execute_parked(&self, tool: &str, args: &serde_json::Value) -> String {
+    async fn execute_parked(&self, parked: &cosmo_gate::ParkedCall) -> String {
         let Some(tools) = self.tools.lock().unwrap().clone() else {
             return "agent not connected".into();
         };
         tools
-            .execute(tool, args.clone())
-            .instrument(tracing::info_span!("tool", tool = %tool, confirmed = true))
+            .execute_approved(parked)
+            .instrument(tracing::info_span!("tool", tool = %parked.tool, confirmed = true))
             .await
     }
 }
@@ -1755,3 +1775,6 @@ mod tests {
         assert_eq!(tail_start(&[], 5), 0);
     }
 }
+
+#[cfg(test)]
+mod multiple_approvals;
