@@ -182,19 +182,31 @@ impl Editor {
         if !ready(engine) {
             return Err(busy());
         }
+        let locked = || error("Unlock the session and try again.");
+        let tracker = engine.lock_tracker.get().ok_or_else(locked)?;
+        if !tracker.lock().unwrap().prompt_available() {
+            return Err(locked());
+        }
         let target = tokio::task::spawn_blocking(capture)
             .await
             .ok()
             .and_then(Result::ok)
             .ok_or_else(|| error("Couldn’t check the active window."))?;
-        if !engine
-            .lock_tracker
-            .get()
-            .is_some_and(|t| t.lock().unwrap().permits_prompt(target.label.is_some()))
-        {
-            return Err(error("Unlock the session and try again."));
+        // Window activation and the lock tracker's 100 ms sample can
+        // straddle a change. Keep the original target throughout the wait.
+        for _ in 0..6 {
+            {
+                let state = tracker.lock().unwrap();
+                if !state.prompt_available() {
+                    return Err(locked());
+                }
+                if state.permits_prompt(target.label.is_some()) {
+                    return Ok(Self { id, permit, target });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        Ok(Self { id, permit, target })
+        Err(error("Window focus changed. Try again."))
     }
     fn show(&self, retry: Option<&str>) -> PromptNotice {
         PromptNotice::Show {
@@ -277,10 +289,17 @@ async fn run(
     }
     let mut active: Option<Editor> = None;
     let mut id = 0;
-    let mut invalid = false;
+    let mut closing = None;
     loop {
         let input = tokio::select! {
             biased;
+            // A missing destruction acknowledgement must never keep the
+            // write permit across a lock, sleep or lost compositor.
+            _ = async {
+                if let Some(at) = closing {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if closing.is_some() => break,
             changed = reset.changed() => {
                 changed?;
                 Input::Reset
@@ -293,9 +312,14 @@ async fn run(
         };
         match input {
             Input::Reset => {
-                invalid = true;
-                // Keep the permit until the editor acknowledges destruction.
-                notify(&mut writer, PromptNotice::Clear).await?;
+                if closing.is_none() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    tokio::time::timeout_at(deadline, notify(&mut writer, PromptNotice::Clear))
+                        .await??;
+                    if active.is_some() {
+                        closing = Some(deadline);
+                    }
+                }
             }
             Input::Open(reply) => {
                 if reply.is_closed() {
@@ -311,7 +335,6 @@ async fn run(
                         let _ = reply.send(e);
                     }
                     Ok(editor) if !reset.has_changed()? && !reply.is_closed() => {
-                        invalid = false;
                         notify(&mut writer, editor.show(None)).await?;
                         active = Some(editor);
                         let _ = reply.send(Response::PromptOpened);
@@ -326,12 +349,12 @@ async fn run(
                     continue;
                 }
                 let mut editor = active.take().unwrap();
+                if closing.take().is_some() {
+                    continue;
+                }
                 let Command::Say { text } = req.cmd else {
                     continue;
                 };
-                if invalid {
-                    continue;
-                }
                 let retry = if let Some(reason) = refusal(&text) {
                     Some(reason)
                 } else if !editor.returned(&engine).await {
@@ -352,15 +375,18 @@ async fn run(
                     notify(&mut writer, editor.show(Some(reason))).await?;
                     active = Some(editor);
                 } else {
-                    let _turn = OwnedRwLockWriteGuard::downgrade(editor.permit);
-                    // Start Say immediately and erase the UI draft without
-                    // waiting for the model. A disconnect cannot replay it.
-                    let (_, cleared) = tokio::join!(
-                        biased;
-                        engine.say(text),
-                        notify(&mut writer, PromptNotice::Clear)
-                    );
-                    cleared?;
+                    let permit = OwnedRwLockWriteGuard::downgrade(editor.permit);
+                    let turn = engine.clone();
+                    let session = reset.clone();
+                    // Commit the turn before writing Clear. Losing the socket
+                    // cannot cancel it, and the reader stays responsive.
+                    tokio::spawn(async move {
+                        let _turn = permit;
+                        if matches!(session.has_changed(), Ok(false)) {
+                            let _ = turn.say(text).await;
+                        }
+                    });
+                    notify(&mut writer, PromptNotice::Clear).await?;
                 }
             }
         }
@@ -380,14 +406,23 @@ mod tests {
     use tokio::{io::AsyncBufReadExt, net::UnixStream, sync::broadcast};
 
     #[derive(Default)]
-    struct Counter(AtomicUsize, tokio::sync::Notify);
+    struct Counter(
+        AtomicUsize,
+        tokio::sync::Notify,
+        std::sync::atomic::AtomicBool,
+    );
     impl Actuator for Counter {
         fn act<'a>(
             &'a self,
             _: &'a Intent,
         ) -> futures::future::BoxFuture<'a, Result<String, String>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok("done".into()) })
+            Box::pin(async move {
+                if self.2.load(Ordering::SeqCst) {
+                    self.1.notified().await;
+                }
+                Ok("done".into())
+            })
         }
     }
     impl ToolHost for Counter {
@@ -424,12 +459,28 @@ mod tests {
             let tracker = Arc::new(Mutex::new(Tracker::default()));
             tracker.lock().unwrap().windows(Ok(active));
             engine.lock_tracker.set(tracker.clone()).unwrap();
+            Self::connect(engine, count, tracker, target).await
+        }
+
+        async fn connect(
+            engine: Arc<Engine>,
+            count: Arc<Counter>,
+            tracker: Arc<Mutex<Tracker>>,
+            target: fn() -> anyhow::Result<Target>,
+        ) -> Self {
             let (client, server) = UnixStream::pair().unwrap();
             let (r, w) = server.into_split();
             tokio::spawn(run(engine.clone(), BufReader::new(r).lines(), w, target));
             let (r, writer) = client.into_split();
             tokio::time::timeout(Duration::from_secs(2), async {
-                while engine.prompt.overlay.lock().unwrap().is_none() {
+                while engine
+                    .prompt
+                    .overlay
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|s| s.is_closed())
+                {
                     tokio::task::yield_now().await
                 }
             })
@@ -442,6 +493,16 @@ mod tests {
                 lines: BufReader::new(r).lines(),
                 writer,
             }
+        }
+        async fn settled(&self) {
+            // A queued writer would block the spawned turn's try_read().
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.engine.prompt.turns.try_write().is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
         async fn notice(&mut self) -> PromptNotice {
             let line = tokio::time::timeout(Duration::from_secs(3), self.lines.next_line())
@@ -536,6 +597,7 @@ mod tests {
         c.submit(id, "Open Firefox").await;
         c.submit(retry, "Open Firefox").await;
         assert!(matches!(c.notice().await, PromptNotice::Clear));
+        c.settled().await;
         assert_eq!(c.count.0.load(Ordering::SeqCst), 1);
     }
 
@@ -546,6 +608,7 @@ mod tests {
         c.submit(id, "open Firefox").await;
         c.submit(id, "open Firefox").await;
         assert!(matches!(c.notice().await, PromptNotice::Clear));
+        c.settled().await;
         let next = c.open().await;
         assert_ne!(id, next);
         assert_eq!(c.count.0.load(Ordering::SeqCst), 1);
@@ -659,5 +722,113 @@ mod tests {
         t.lose_signals();
         t.windows(Ok(false));
         assert!(!t.permits_prompt(false));
+    }
+
+    #[tokio::test]
+    async fn long_turn_allows_immediate_busy_restart_and_lock() {
+        let mut c = Client::new(empty, false).await;
+        c.count.2.store(true, Ordering::SeqCst);
+        let id = c.open().await;
+        c.submit(id, "Open Firefox").await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(c.notice().await, PromptNotice::Clear));
+            while c.count.0.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let response = c.engine.handle(Command::Prompt).await;
+            assert!(matches!(response, Response::Error { message } if message.contains("finish")));
+            drop(c.writer);
+            assert!(c.lines.next_line().await.unwrap().is_none());
+            let mut restarted = Client::connect(c.engine, c.count, c.tracker, empty).await;
+            restarted.tracker.lock().unwrap().lock_signal();
+            assert!(matches!(restarted.notice().await, PromptNotice::Clear));
+            assert!(restarted.engine.prompt.turns.try_write().is_err());
+            restarted.count.1.notify_one();
+            restarted.settled().await;
+            assert_eq!(restarted.count.0.load(Ordering::SeqCst), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn assert_recovered(c: &Client) {
+        let result = c.engine.say("Open Firefox".into()).await;
+        assert!(matches!(
+            result,
+            Response::Said {
+                result: cosmo_ipc::TurnResult::Reflexed { .. }
+            }
+        ));
+        c.engine.attach_tools(c.count.clone(), 1);
+        let token = c
+            .engine
+            .gate()
+            .park("click", serde_json::json!({}), "click".into());
+        c.count.1.notify_one();
+        let response = c.engine.handle(Command::Confirm { token }).await;
+        assert!(matches!(
+            response,
+            Response::Confirm {
+                outcome: cosmo_ipc::ConfirmOutcome::Executed { summary, .. }
+            } if summary == "done"
+        ));
+        assert_eq!(c.count.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_clear_disconnects_and_releases_the_editor() {
+        let mut c = Client::new(empty, false).await;
+        c.open().await;
+        c.tracker.lock().unwrap().lock_signal();
+        assert!(matches!(c.notice().await, PromptNotice::Clear));
+        assert!(c.engine.prompt.turns.try_read().is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), c.lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_recovered(&c).await;
+    }
+
+    #[tokio::test]
+    async fn lost_overlay_releases_turns_and_approvals_without_sending() {
+        let mut c = Client::new(empty, false).await;
+        c.open().await;
+        c.writer.shutdown().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), c.lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_recovered(&c).await;
+    }
+
+    #[tokio::test]
+    async fn opening_waits_for_a_stale_sample_but_never_for_a_lock() {
+        let c = Client::new(empty, true).await;
+        let open = c.engine.handle(Command::Prompt);
+        tokio::pin!(open);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut open)
+                .await
+                .is_err()
+        );
+        c.tracker.lock().unwrap().windows(Ok(false));
+        assert!(matches!(open.await, Response::PromptOpened));
+        for lost in [false, true] {
+            let c = Client::new(|| panic!("must refuse before capturing"), false).await;
+            if lost {
+                c.tracker.lock().unwrap().lose_signals();
+            } else {
+                c.tracker.lock().unwrap().lock_signal();
+            }
+            assert!(
+                matches!(c.engine.handle(Command::Prompt).await,Response::Error{message} if message.contains("Unlock"))
+            );
+        }
     }
 }

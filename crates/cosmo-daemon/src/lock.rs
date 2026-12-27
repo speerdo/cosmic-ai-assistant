@@ -61,8 +61,12 @@ impl Tracker {
         }
     }
 
+    pub(crate) fn prompt_available(&self) -> bool {
+        !self.signals_lost && !self.pending_lock && self.active.is_some()
+    }
+
     pub(crate) fn permits_prompt(&self, has_target: bool) -> bool {
-        !self.signals_lost && !self.pending_lock && self.active == Some(has_target)
+        self.prompt_available() && self.active == Some(has_target)
     }
 
     /// logind said Lock (or the machine is about to sleep).

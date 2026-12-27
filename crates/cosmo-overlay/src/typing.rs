@@ -11,12 +11,18 @@ use tokio::{
     sync::mpsc,
 };
 
-type Channel = mpsc::UnboundedSender<Request>;
+use tokio::time::{Duration, Instant};
+
+pub(super) enum Outbound {
+    Closing(Instant),
+    Reply(Request),
+}
+type Channel = mpsc::UnboundedSender<Outbound>;
 type Task = cosmic::Task<cosmic::Action<Message>>;
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Notice(PromptNotice, Channel),
-    Clear,
+    Disconnected,
     Focus(window::Id),
     Edit(window::Id, Redacted),
     Close(window::Id, Exit),
@@ -61,7 +67,7 @@ fn connection() -> impl futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(8, |mut out: Sender<Message>| async move {
         loop {
             let _ = connected(&mut out).await;
-            if out.send(msg(Action::Clear)).await.is_err() {
+            if out.send(msg(Action::Disconnected)).await.is_err() {
                 return;
             }
             tokio::time::sleep(cosmo_ipc::client::RETRY).await;
@@ -70,17 +76,34 @@ fn connection() -> impl futures::Stream<Item = Message> {
 }
 async fn connected(out: &mut Sender<Message>) -> std::io::Result<()> {
     let stream = UnixStream::connect(cosmo_ipc::socket_path()).await?;
+    session(stream, out).await
+}
+async fn session(stream: UnixStream, out: &mut Sender<Message>) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     // UI handles belong to this connection only. Never replay across a restart.
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let _ = tx.send(Request {
+    let _ = tx.send(Outbound::Reply(Request {
         id: 0,
         cmd: Command::WatchPrompt,
-    });
+    }));
+    let mut closing = None;
     loop {
         tokio::select! {
-            Some(request) = rx.recv() => {
+            biased;
+            // Use an absolute deadline so a late Done cannot send the
+            // text even when both messages were queued together.
+            _ = async {
+                if let Some(at) = closing {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if closing.is_some() => return Ok(()),
+            Some(action) = rx.recv() => {
+                let request = match action {
+                    Outbound::Closing(at) => { closing = Some(at); continue; }
+                    Outbound::Reply(req) => req,
+                };
+                if closing.take().is_some_and(|at| Instant::now() >= at) { return Ok(()) }
                 let mut line = serde_json::to_vec(&request)?;
                 line.push(b'\n');
                 write.write_all(&line).await?;
@@ -136,7 +159,15 @@ impl Editor {
                 });
                 return layer(surface, true);
             }
-            Action::Clear | Action::Notice(PromptNotice::Clear, _) => {
+            Action::Disconnected => {
+                self.draft = Redacted::default();
+                if let Some(form) = self.open.take() {
+                    return cosmic::surface::surface_task(
+                        cosmic::surface::action::destroy_layer_shell(form.surface),
+                    );
+                }
+            }
+            Action::Notice(PromptNotice::Clear, _) => {
                 self.draft = Redacted::default();
                 if let Some(form) = self.open.as_mut() {
                     if form.exit.is_some() {
@@ -163,7 +194,11 @@ impl Editor {
                 if exit == Exit::Discard {
                     self.draft = Redacted::default()
                 }
-                self.open.as_mut().unwrap().exit = Some(exit);
+                let form = self.open.as_mut().unwrap();
+                form.exit = Some(exit);
+                let _ = form
+                    .channel
+                    .send(Outbound::Closing(Instant::now() + Duration::from_secs(2)));
                 return cosmic::surface::surface_task(
                     cosmic::surface::action::destroy_layer_shell(id),
                 );
@@ -177,7 +212,11 @@ impl Editor {
                 } else {
                     Command::ClosePrompt
                 };
-                if form.channel.send(Request { id: form.id, cmd }).is_err() {
+                if form
+                    .channel
+                    .send(Outbound::Reply(Request { id: form.id, cmd }))
+                    .is_err()
+                {
                     self.draft = Redacted::default()
                 }
             }
@@ -283,12 +322,13 @@ mod tests {
         for exit in [Exit::Send, Exit::Send, Exit::Keep] {
             apply(&mut editor, Action::Close(id, exit));
         }
+        assert!(matches!(rx.try_recv(), Ok(Outbound::Closing(_))));
         assert!(rx.try_recv().is_err());
         apply(&mut editor, Action::Gone(id));
         let fresh = show(&mut editor, &tx, 2, Some("Focus didn’t return".into()));
         apply(&mut editor, Action::Gone(id));
         assert!(
-            matches!(rx.try_recv().unwrap(),Request{id:1,cmd:Command::Say{text}} if text=="Open Firefox")
+            matches!(rx.try_recv().unwrap(),Outbound::Reply(Request{id:1,cmd:Command::Say{text}}) if text=="Open Firefox")
         );
         assert!(rx.try_recv().is_err());
         assert!(editor.editable(fresh));
@@ -308,7 +348,14 @@ mod tests {
             }
             apply(&mut editor, Action::Close(id, exit));
             apply(&mut editor, Action::Gone(id));
-            assert!(matches!(rx.try_recv().unwrap().cmd, Command::ClosePrompt));
+            assert!(matches!(rx.try_recv(), Ok(Outbound::Closing(_))));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Outbound::Reply(Request {
+                    cmd: Command::ClosePrompt,
+                    ..
+                }))
+            ));
         }
         assert!(editor.draft.0.is_empty());
     }
@@ -328,7 +375,54 @@ mod tests {
             apply(&mut editor, Action::Notice(PromptNotice::Clear, tx));
             apply(&mut editor, Action::Gone(id));
             assert!(editor.draft.0.is_empty());
-            assert!(matches!(rx.try_recv().unwrap().cmd, Command::ClosePrompt));
+            assert!(matches!(rx.try_recv(), Ok(Outbound::Closing(_))));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Outbound::Reply(Request {
+                    cmd: Command::ClosePrompt,
+                    ..
+                }))
+            ));
         }
+    }
+
+    #[tokio::test]
+    async fn missing_done_closes_socket_without_sending_even_on_late_done() {
+        use futures::StreamExt;
+        let (client, server) = UnixStream::pair().unwrap();
+        let (mut out, mut notices) = futures::channel::mpsc::channel(4);
+        let task = tokio::spawn(async move { session(client, &mut out).await });
+        let (r, mut w) = server.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let first: Request =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(matches!(first.cmd, Command::WatchPrompt));
+        let mut bytes = serde_json::to_vec(&PromptNotice::Show {
+            id: 1,
+            target: None,
+            retry: None,
+        })
+        .unwrap();
+        bytes.push(b'\n');
+        w.write_all(&bytes).await.unwrap();
+        let Message::Typing(show) = notices.next().await.unwrap() else {
+            panic!()
+        };
+        let mut editor = Editor::default();
+        apply(&mut editor, show);
+        let id = editor.surface().unwrap();
+        type_in(&mut editor, id, "Do not send");
+        apply(&mut editor, Action::Close(id, Exit::Send));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        task.await.unwrap().unwrap();
+        apply(&mut editor, Action::Disconnected);
+        apply(&mut editor, Action::Gone(id));
+        assert!(editor.draft.0.is_empty() && editor.surface().is_none());
     }
 }
