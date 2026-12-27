@@ -84,6 +84,7 @@ enum Message {
     Update(Update),
     Surface(cosmic::surface::Action<Message>),
     PopupClosed(Id),
+    Prompt,
     SetPaused(bool),
     ToggleVoices,
     ToggleStatus,
@@ -208,6 +209,12 @@ impl cosmic::Application for Applet {
                     return Task::batch(tasks);
                 }
                 return surface;
+            }
+            Message::Prompt => {
+                if let Some(id) = self.popup {
+                    return cosmic::task::message(cosmic::Action::Surface(destroy_popup(id)))
+                        .chain(request(Command::Prompt));
+                }
             }
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
@@ -855,6 +862,7 @@ impl Applet {
             col = col.push(widget::divider::horizontal::default());
             return col.push(self.power_section()).into();
         }
+        col = col.push(button::standard("Type to Cosmo").on_press(Message::Prompt));
         col = col.push(
             Row::new()
                 .align_y(Alignment::Center)

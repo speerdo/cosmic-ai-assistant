@@ -98,6 +98,12 @@ pub enum Command {
     Status,
     /// Full readiness report (daemon-side view).
     Doctor,
+    /// Open the typing surface on the connected overlay.
+    Prompt,
+    /// Upgrade this connection to the overlay's private prompt channel.
+    WatchPrompt,
+    /// On the prompt channel only, release an editor without sending.
+    ClosePrompt,
     /// Submit a user turn.
     Say { text: String },
     /// Resolve a pending held action **locally** (invariant #4: never a model
@@ -154,6 +160,19 @@ impl std::fmt::Debug for Redacted {
     }
 }
 
+/// Only on a WatchPrompt connection. Each Show authorizes one Say or
+/// ClosePrompt on this same connection, with the matching request id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "prompt", rename_all = "snake_case")]
+pub enum PromptNotice {
+    Show {
+        id: u64,
+        target: Option<String>,
+        retry: Option<String>,
+    },
+    Clear,
+}
+
 /// Daemon → client message: a response or a broadcast event, one per line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -185,6 +204,7 @@ impl DaemonMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    PromptOpened,
     Status(StatusInfo),
     Doctor(DoctorReport),
     Said {

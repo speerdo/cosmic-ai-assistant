@@ -29,6 +29,7 @@ mod ai_failure;
 pub mod engine;
 mod hold_details;
 pub mod lock;
+mod prompt;
 pub mod reflex;
 pub mod speech;
 pub mod toolhost;
@@ -243,6 +244,11 @@ async fn serve(
                     }
                     Ok(Some(line)) => {
                         match serde_json::from_str::<Request>(&line) {
+                            Ok(Request { cmd: cosmo_ipc::Command::WatchPrompt, .. }) => {
+                                // Never route this connection back to trusted CLI Say.
+                                let _ = prompt::serve(engine, lines, writer).await;
+                                return;
+                            }
                             Ok(req) => {
                                 // Events keep flowing while the command runs:
                                 // `say` shows its tool calls live and `voice

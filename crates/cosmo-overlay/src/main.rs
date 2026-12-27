@@ -1,15 +1,16 @@
 //! `cosmo-overlay`: cosmo's face (phase-6 spec §6.3). A libcosmic layer
 //! surface at the bottom centre of the screen, shown only while there's
-//! something to see, never taking keyboard focus.
+//! something to see. Only the separate typing surface takes keyboard focus.
 //!
-//! It owns nothing: it follows the daemon's events (`cosmo_ipc::client`),
-//! and its only actions are the local confirm and cancel of a held action,
-//! the same commands `cosmo confirm` / `cosmo cancel` send.
+//! It keeps one draft in memory, follows the daemon’s events,
+//! and sends edited requests over the daemon's dedicated prompt channel.
 //!
 //! Redraw discipline: the subscription applies each burst of events to the
 //! view model itself and emits at most one message per burst, only when
 //! something visible changed (`view::apply_burst`); iced then coalesces
 //! redraws onto the compositor's frame callbacks.
+
+mod typing;
 
 use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
@@ -57,6 +58,7 @@ fn main() -> cosmic::iced::Result {
 }
 
 struct Overlay {
+    typing: typing::Editor,
     core: cosmic::app::Core,
     view: View,
     /// The layer surface, while the overlay is on screen.
@@ -68,6 +70,7 @@ struct Overlay {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Typing(typing::Action),
     /// The view model after a burst that changed something visible.
     View(Box<View>),
     Confirm(String),
@@ -97,6 +100,7 @@ impl cosmic::Application for Overlay {
         (
             Self {
                 core,
+                typing: Default::default(),
                 view: View::default(),
                 surface: None,
                 dismissed: None,
@@ -106,11 +110,15 @@ impl cosmic::Application for Overlay {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::run(events)
+        Subscription::batch([Subscription::run(events), typing::subscription()])
     }
 
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
+            Message::Typing(action) => {
+                let task = self.typing.update(action);
+                Task::batch([task, self.sync_surface()])
+            }
             Message::View(view) => {
                 if self.view.ai_failure != view.ai_failure {
                     self.dismissed = None;
@@ -153,6 +161,9 @@ impl cosmic::Application for Overlay {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.typing.surface() == Some(id) {
+            return self.typing.view(id);
+        }
         if Some(id) != self.surface {
             return widget::Space::new().into();
         }
@@ -166,39 +177,13 @@ impl Overlay {
     /// Create the surface when there's something to show, destroy it when
     /// there isn't.
     fn sync_surface(&mut self) -> Task<cosmic::Action<Message>> {
-        let showing = self.view.visible() && self.dismissed.is_none();
+        let showing =
+            self.typing.surface().is_none() && self.view.visible() && self.dismissed.is_none();
         match (showing, self.surface) {
             (true, None) => {
                 let id = window::Id::unique();
                 self.surface = Some(id);
-                cosmic::surface::surface_task(cosmic::surface::action::simple_layer_shell(
-                    cosmic::surface::action::LiveSettings::default,
-                    move || {
-                        SctkLayerSurfaceSettings {
-                        id,
-                        layer: Layer::Overlay,
-                        keyboard_interactivity: KeyboardInteractivity::None,
-                        anchor: Anchor::BOTTOM,
-                        output: IcedOutput::Active,
-                        namespace: "cosmo-overlay".into(),
-                        margin: cosmic::iced::platform_specific::runtime::wayland::layer_surface::IcedMargin {
-                            bottom: BOTTOM_MARGIN,
-                            ..Default::default()
-                        },
-                        // None: sized to the content by the autosize widget
-                        // in `view_window`.
-                        size: None,
-                        // 0: stay clear of the dock's and panel's reserved
-                        // space (-1 drew the card over the dock).
-                        exclusive_zone: 0,
-                        ..Default::default()
-                    }
-                    },
-                    // No view here: the surface is drawn by `view_window`.
-                    // (`app_layer_shell` without one falls back to the main
-                    // `view`, which drew an empty 1×1 surface.)
-                    None::<fn() -> Element<'static, cosmic::Action<Message>>>,
-                ))
+                layer(id, false)
             }
             (false, Some(id)) => {
                 self.surface = None;
@@ -358,4 +343,45 @@ fn waveform(levels: &[f32]) -> Element<'_, Message> {
         );
     }
     bars.into()
+}
+
+fn layer(id: window::Id, typing: bool) -> Task<cosmic::Action<Message>> {
+    cosmic::surface::surface_task(cosmic::surface::action::simple_layer_shell(
+        cosmic::surface::action::LiveSettings::default,
+        move || {
+            SctkLayerSurfaceSettings {
+                id,
+                layer: Layer::Overlay,
+                keyboard_interactivity: if typing {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                },
+                anchor: Anchor::BOTTOM,
+                output: IcedOutput::Active,
+                namespace: (if typing {
+                    "cosmo-prompt"
+                } else {
+                    "cosmo-overlay"
+                })
+                .into(),
+                margin:
+                    cosmic::iced::platform_specific::runtime::wayland::layer_surface::IcedMargin {
+                        bottom: BOTTOM_MARGIN,
+                        ..Default::default()
+                    },
+                // None: sized to the content by the autosize widget
+                // in `view_window`.
+                size: None,
+                // 0: stay clear of the dock's and panel's reserved
+                // space (-1 drew the card over the dock).
+                exclusive_zone: 0,
+                ..Default::default()
+            }
+        },
+        // No view here: the surface is drawn by `view_window`.
+        // (`app_layer_shell` without one falls back to the main
+        // `view`, which drew an empty 1×1 surface.)
+        None::<fn() -> Element<'static, cosmic::Action<Message>>>,
+    ))
 }

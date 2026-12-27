@@ -222,11 +222,12 @@ impl Reasoning {
 }
 
 pub struct Engine {
+    pub(crate) prompt: crate::prompt::Prompt,
     cfg: Config,
     gate: Arc<Gate>,
     events: broadcast::Sender<Event>,
     state: Arc<StateCell>,
-    paused: AtomicBool,
+    pub(crate) paused: AtomicBool,
     version: &'static str,
     /// Lock policy mode from findings §L: `Logind` on GNOME (hint flips),
     /// `DenyAll` on COSMIC (logind stays `no` even when locked — upstream
@@ -270,7 +271,7 @@ pub struct Engine {
     sign_in: Mutex<Option<tokio::task::AbortHandle>>,
     /// COSMIC's lock state, tracked live (`crate::lock`) once started. It
     /// sets the gate itself; without it COSMIC stays deny-all.
-    lock_tracker: OnceLock<Arc<Mutex<crate::lock::Tracker>>>,
+    pub(crate) lock_tracker: OnceLock<Arc<Mutex<crate::lock::Tracker>>>,
 }
 
 impl Engine {
@@ -281,6 +282,7 @@ impl Engine {
             _ => LockMode::LogindHint,
         };
         Self {
+            prompt: Default::default(),
             ai: Arc::new(Reasoning {
                 reasoning_cfg: Mutex::new(cfg.clone()),
                 recovery: Mutex::default(),
@@ -595,7 +597,11 @@ impl Engine {
     /// this with the MCP agent; tests pass a fake.
     pub fn attach_tools(&self, host: Arc<dyn ToolHost>, agent_tool_count: usize) {
         self.agent_tools.store(agent_tool_count, Ordering::SeqCst);
-        *self.tools.lock().unwrap() = Some(host);
+        *self.tools.lock().unwrap() = Some(Arc::new(crate::prompt::GuardedTools {
+            host,
+            turns: self.prompt.turns.clone(),
+            gate: self.gate.clone(),
+        }));
     }
 
     /// On COSMIC, track the lock from logind's signals and the compositor
@@ -655,7 +661,7 @@ impl Engine {
         self.state.set(state);
     }
 
-    fn state(&self) -> State {
+    pub(crate) fn state(&self) -> State {
         self.state.get()
     }
 
@@ -709,6 +715,10 @@ impl Engine {
         match cmd {
             Command::Status => Response::Status(self.status()),
             Command::Doctor => Response::Doctor(self.doctor().await),
+            Command::Prompt => self.prompt.open().await,
+            Command::WatchPrompt | Command::ClosePrompt => Response::Error {
+                message: "Expected an overlay connection".into(),
+            },
             Command::Say { text } => self.say(text).await,
             Command::Confirm { token } => self.confirm(token).await,
             Command::Cancel { token } => {
@@ -1245,7 +1255,7 @@ impl Engine {
     }
 
     /// A typed turn (`cosmo say`).
-    async fn say(&self, text: String) -> Response {
+    pub(crate) async fn say(&self, text: String) -> Response {
         Response::Said {
             result: self.utterance(text, UtteranceSource::Typed).await,
         }
@@ -1291,6 +1301,11 @@ impl Engine {
 
     /// One user turn, typed or spoken. Confirmation and reflexes stay local.
     pub async fn utterance(&self, text: String, source: UtteranceSource) -> TurnResult {
+        let Ok(_turn) = self.prompt.turns.try_read() else {
+            return TurnResult::Failed {
+                reason: "Close the typing box first.".into(),
+            };
+        };
         if self.paused.load(Ordering::SeqCst) {
             return self.local_failure(source, "daemon is paused (cosmo toggle to resume)");
         }
@@ -1526,6 +1541,11 @@ impl Engine {
     /// [`Gate::same_response_verdict`], which escalates to Deny before
     /// anything is ever parked.
     async fn confirm(&self, token: String) -> Response {
+        let Ok(_turn) = self.prompt.turns.try_read() else {
+            return Response::Error {
+                message: "Close the typing box first.".into(),
+            };
+        };
         self.interrupt_speech();
         self.gate.begin_turn();
         let result = self.gate.confirm_token(&token);
